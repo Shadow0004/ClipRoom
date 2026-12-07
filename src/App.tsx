@@ -1,0 +1,706 @@
+import { useEffect, useRef, useState } from 'react';
+import { invoke } from '@tauri-apps/api/core';
+import { readText, writeText, clear } from '@tauri-apps/plugin-clipboard-manager';
+
+type Sig = 'High' | 'Mid' | 'Low';
+type Peer = { id: string; name: string; pingMs: number; signal: Sig };
+type FileInfo = { name: string; size: number; pct: number; sha?: string; url?: string; ok?: boolean };
+type Msg = {
+  key: string;
+  sys?: boolean;
+  me?: boolean;
+  from?: string;
+  to: string;
+  text?: string;
+  secret?: boolean;
+  file?: FileInfo;
+  t: string;
+};
+type RadioTelemetry = {
+  pin: string;
+  ip: string;
+  bleAvailable: boolean;
+  bleStatus: string;
+  wifiBurstActive: boolean;
+  burstEpoch: number;
+  ssid: string;
+  passphrase: string;
+  apError: string | null;
+  secondsRemaining: number;
+  cooldownSecs: number;
+};
+type DiscoveredRoom = {
+  pin: string;
+  ssid: string;
+  source: string;
+  signal: Sig;
+  burstActive: boolean;
+  burstNonce: string;
+};
+type Incoming = { chunks: Uint8Array[]; got: number; size: number; sha: string; pct: number };
+
+const hex = (b: ArrayBuffer | Uint8Array) =>
+  Array.from(b instanceof Uint8Array ? b : new Uint8Array(b), (x) => x.toString(16).padStart(2, '0')).join('');
+const clock = () => new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+const fmt = (n: number) => (n > 1e6 ? (n / 1e6).toFixed(1) + ' MB' : n > 1e3 ? (n / 1e3).toFixed(0) + ' KB' : n + ' B');
+const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+const CHUNK = 64 * 1024;
+
+const TAGLINES = [
+  "Clipboard Share: Sharing is caring... unless it's your browser history.",
+  "Clipboard Share: Sharing is caring — especially 5 minutes before a deadline.",
+  "Clipboard Share: Sharing is caring, mostly because nobody carries a pendrive anymore.",
+  "Sharing is caring. Copying is engineering. Do both 100% offline.",
+  "Stop messaging yourself on WhatsApp just to move a link. Share offline.",
+  "Ctrl+C on my screen, Ctrl+V on yours. Zero Wi-Fi, maximum laziness.",
+  "My clipboard? No, OUR clipboard. No cables, no cloud, no drama.",
+  "Zero internet. Zero pendrives. Just pure, wireless copy-paste magic.",
+  "Because emailing yourself a 2-line code snippet is a cry for help.",
+  "Officially retiring your 'Saved Messages' chat since 2026.",
+  "AirDrop who? Works without selling a kidney or touching the cloud.",
+  "Transferring files faster than college Wi-Fi can load a login page.",
+  "No router, no internet, no 'bro send it on Telegram'.",
+  "Ctrl+C, Ctrl+V, and pretend you wrote it from scratch. Offline.",
+  "Saving your battery and your dignity — one offline snippet at a time.",
+  "Peer-to-peer therapy for people tired of typing URLs letter by letter.",
+  "Bluetooth takes the wheel while Wi-Fi naps. Peak lazy engineering.",
+  "Because USB cables are always plugged in upside down anyway.",
+  "Instant offline sharing. Zero cloud servers judging your variable names.",
+  "Copy here, paste there. Even when the Wi-Fi goes on vacation."
+];
+
+function pickTagline(exclude?: string): string {
+  const last = exclude ?? localStorage.getItem('cliproom_last_tagline') ?? '';
+  const pool = TAGLINES.filter((t) => t !== last);
+  const next = pool[Math.floor(Math.random() * pool.length)] ?? TAGLINES[0];
+  localStorage.setItem('cliproom_last_tagline', next);
+  return next;
+}
+
+export default function App() {
+  const [screen, setScreen] = useState<'lobby' | 'room'>('lobby');
+  const [tagline, setTagline] = useState(() => pickTagline());
+  const [tab, setTab] = useState<'host' | 'join'>('host');
+  const [name, setName] = useState('');
+  const [pinIn, setPinIn] = useState('');
+  const [nonceIn, setNonceIn] = useState('');
+  const [hostIp, setHostIp] = useState('192.168.137.1');
+  const [skipWifi, setSkip] = useState(false);
+  const [rooms, setRooms] = useState<DiscoveredRoom[]>([]);
+  const [busy, setBusy] = useState('');
+  const [err, setErr] = useState('');
+  const [radio, setRadio] = useState<RadioTelemetry | null>(null);
+  const [cooldown, setCooldown] = useState(15);
+  const [isHost, setIsHost] = useState(false);
+  const [pin, setPin] = useState('');
+  const [peers, setPeers] = useState<Peer[]>([]);
+  const [msgs, setMsgs] = useState<Msg[]>([]);
+  const [target, setTarget] = useState('ALL');
+  const [auto, setAuto] = useState(false);
+  const [secret, setSecret] = useState(false);
+  const [draft, setDraft] = useState('');
+  const [toast, setToast] = useState('');
+  const [drop, setDrop] = useState(false);
+
+  const ws = useRef<WebSocket | null>(null);
+  const me = useRef('');
+  const nameR = useRef('');
+  const tgt = useRef('ALL');
+  const autoR = useRef(false);
+  const inc = useRef(new Map<string, Incoming>());
+  const last = useRef('');
+  const fileIn = useRef<HTMLInputElement>(null);
+  const endRef = useRef<HTMLDivElement>(null);
+
+  const flash = (t: string) => {
+    setToast(t);
+    setTimeout(() => setToast(''), 1400);
+  };
+  const add = (m: Omit<Msg, 't'>) => setMsgs((l) => [...l, { ...m, t: clock() }]);
+  const sys = (text: string) => add({ key: crypto.randomUUID(), sys: true, to: 'ALL', text });
+  const patch = (key: string, f: Partial<FileInfo>) =>
+    setMsgs((l) => l.map((x) => (x.key === key && x.file ? { ...x, file: { ...x.file, ...f } } : x)));
+
+  useEffect(() => {
+    endRef.current?.scrollIntoView();
+  }, [msgs]);
+
+  // Poll host radio telemetry every 1s to show live BLE Standby vs Rotating Wi-Fi Burst status
+  useEffect(() => {
+    if (screen !== 'room' || !isHost) return;
+    const t = setInterval(async () => {
+      try {
+        const tel = await invoke<RadioTelemetry | null>('get_radio_telemetry');
+        if (tel) setRadio(tel);
+      } catch { }
+    }, 1000);
+    return () => clearInterval(t);
+  }, [screen, isHost]);
+
+  async function copySecretAware(text: string, isSecret?: boolean) {
+    await writeText(text);
+    flash('Copied to clipboard');
+    if (isSecret) setTimeout(() => clear().catch(() => { }), 30000);
+  }
+
+  async function onFrame(d: string | ArrayBuffer) {
+    if (typeof d !== 'string') {
+      const u = new Uint8Array(d);
+      const id = hex(u.slice(0, 16));
+      const f = inc.current.get(id);
+      if (!f) return;
+      f.chunks.push(u.slice(16));
+      f.got += u.length - 16;
+      const pct = f.size ? Math.floor((f.got / f.size) * 100) : 100;
+      if (pct !== f.pct) {
+        f.pct = pct;
+        patch(id, { pct });
+      }
+      if (f.got >= f.size) {
+        inc.current.delete(id);
+        const blob = new Blob(f.chunks as BlobPart[]);
+        const sha = hex(await crypto.subtle.digest('SHA-256', await blob.arrayBuffer()));
+        patch(id, {
+          pct: 100,
+          ok: sha === f.sha,
+          sha: sha.slice(0, 12) + '…',
+          url: URL.createObjectURL(blob),
+        });
+      }
+      return;
+    }
+    const m = JSON.parse(d);
+    if (m.type === 'PEER_LIST') {
+      setPeers((m.peers as Peer[]).filter((p) => p.id !== me.current));
+    } else if (m.type === 'PING') {
+      ws.current?.send(JSON.stringify({ type: 'PONG', sentAtEpochMs: m.sentAtEpochMs }));
+    } else if (m.type === 'CLIPBOARD_MSG') {
+      add({
+        key: m.msgId,
+        from: m.senderName,
+        to: m.targetId === 'ALL' ? 'ALL' : 'ME',
+        text: m.text,
+        secret: m.isSecret,
+      });
+      if (autoR.current) {
+        last.current = m.text;
+        copySecretAware(m.text, m.isSecret).catch(() => { });
+      }
+    } else if (m.type === 'FILE_OFFER') {
+      inc.current.set(m.fileId, { chunks: [], got: 0, size: m.fileSize, sha: m.sha256, pct: 0 });
+      add({
+        key: m.fileId,
+        from: m.senderName,
+        to: m.targetId === 'ALL' ? 'ALL' : 'ME',
+        file: { name: m.fileName, size: m.fileSize, pct: 0 },
+      });
+    }
+  }
+
+  function connect(host: string, code: string): Promise<void> {
+    return new Promise((res, rej) => {
+      const s = new WebSocket(`ws://${host}:8765`);
+      s.binaryType = 'arraybuffer';
+      let ok = false;
+      s.onopen = () =>
+        s.send(JSON.stringify({ type: 'AUTH_JOIN', roomCode: code, peerId: '', displayName: nameR.current }));
+      s.onerror = () => {
+        if (!ok) rej(new Error('Cannot reach the host'));
+      };
+      s.onclose = () => {
+        if (ok) sys('Socket closed (Wi-Fi burst slept or disconnected). Re-join when burst wakes.');
+        else rej(new Error('Connection closed'));
+      };
+      s.onmessage = (e) => {
+        if (!ok && typeof e.data === 'string') {
+          const m = JSON.parse(e.data);
+          if (m.type === 'AUTH_OK') {
+            ok = true;
+            me.current = m.peerId;
+            ws.current = s;
+            res();
+            return;
+          }
+          if (m.type === 'AUTH_FAIL') {
+            rej(new Error(m.reason));
+            s.close();
+            return;
+          }
+        }
+        onFrame(e.data);
+      };
+    });
+  }
+
+  function enter(code: string, host: boolean, note?: string) {
+    setPin(code);
+    setIsHost(host);
+    setTarget('ALL');
+    tgt.current = 'ALL';
+    setMsgs([
+      {
+        key: 's0',
+        sys: true,
+        to: 'ALL',
+        t: clock(),
+        text: host
+          ? `Room ${code} active. Hybrid Eco Mode: BLE standby + rotating Wi-Fi Direct bursts.`
+          : `Joined room ${code}.`,
+      },
+      ...(note ? [{ key: 's1', sys: true, to: 'ALL', t: clock(), text: note }] : []),
+    ]);
+    setScreen('room');
+  }
+
+  async function hostRoom() {
+    setErr('');
+    setBusy('Starting BLE beacon & initial Wi-Fi Direct burst…');
+    nameR.current = name || 'Host';
+    try {
+      const tel = await invoke<RadioTelemetry>('create_room', { cooldownSecs: cooldown });
+      setRadio(tel);
+      await connect('127.0.0.1', tel.pin);
+      enter(
+        tel.pin,
+        true,
+        tel.apError
+          ? `Soft-AP notice: ${tel.apError}`
+          : `Burst #${tel.burstEpoch} SSID: ${tel.ssid} (auto-sleeps after ${tel.cooldownSecs}s idle)`
+      );
+    } catch (e) {
+      setErr(e instanceof Error ? e.message : String(e));
+    }
+    setBusy('');
+  }
+
+  async function joinRoom() {
+    setErr('');
+    nameR.current = name || 'Guest';
+    try {
+      if (!skipWifi) {
+        setBusy(`Connecting to dynamic burst SSID for PIN ${pinIn}…`);
+        const joinedSsid = await invoke<string>('join_wifi', { pin: pinIn, nonce: nonceIn || null });
+        setBusy(`Connected to ${joinedSsid}, opening room socket…`);
+      }
+      let lastErr: unknown = new Error('Could not connect');
+      for (let i = 1; i <= 8; i++) {
+        setBusy(`Handshaking with host (${i}/8)…`);
+        try {
+          await connect(hostIp, pinIn);
+          enter(pinIn, false);
+          setBusy('');
+          return;
+        } catch (e) {
+          lastErr = e;
+          if (/PIN|attempts/.test(String(e))) break;
+          await sleep(1400);
+        }
+      }
+      throw lastErr;
+    } catch (e) {
+      setErr(e instanceof Error ? e.message : String(e));
+    }
+    setBusy('');
+  }
+
+  async function leave() {
+    const s = ws.current;
+    ws.current = null;
+    if (s) {
+      s.onclose = null;
+      s.close();
+    }
+    if (isHost) await invoke('close_room');
+    setPeers([]);
+    setMsgs([]);
+    setRadio(null);
+    setScreen('lobby');
+  }
+
+  async function ensureBurstAwake() {
+    if (!isHost) return;
+    try {
+      const prevEpoch = radio?.burstEpoch ?? 0;
+      const tel = await invoke<RadioTelemetry>('wake_wifi_burst');
+      setRadio(tel);
+      if (tel.burstEpoch > prevEpoch && !tel.apError) {
+        sys(`Wi-Fi Burst #${tel.burstEpoch} awake → New SSID: ${tel.ssid}`);
+      }
+    } catch { }
+  }
+
+  async function share(text: string, isSecret: boolean) {
+    if (!text || ws.current?.readyState !== 1) return;
+    await ensureBurstAwake();
+    const msgId = crypto.randomUUID();
+    ws.current.send(
+      JSON.stringify({
+        type: 'CLIPBOARD_MSG',
+        msgId,
+        senderId: me.current,
+        senderName: nameR.current,
+        targetId: tgt.current,
+        text,
+        isSecret,
+        timestamp: Date.now(),
+      })
+    );
+    add({ key: msgId, me: true, to: tgt.current, text, secret: isSecret });
+  }
+
+  function send() {
+    share(draft.trim(), secret);
+    setDraft('');
+    setSecret(false);
+  }
+
+  async function sendFile(f: File) {
+    const s = ws.current;
+    if (!s) return;
+    await ensureBurstAwake();
+    const fullBuf = await f.arrayBuffer();
+    const sha = hex(await crypto.subtle.digest('SHA-256', fullBuf));
+    const idb = crypto.getRandomValues(new Uint8Array(16));
+    const fid = hex(idb);
+    s.send(
+      JSON.stringify({
+        type: 'FILE_OFFER',
+        fileId: fid,
+        senderName: nameR.current,
+        targetId: tgt.current,
+        fileName: f.name,
+        fileSize: f.size,
+        sha256: sha,
+      })
+    );
+    add({ key: fid, me: true, to: tgt.current, file: { name: f.name, size: f.size, pct: 0, sha: sha.slice(0, 12) + '…' } });
+    let pct = 0;
+    for (let o = 0; o === 0 || o < fullBuf.byteLength; o += CHUNK) {
+      while (s.bufferedAmount > 1 << 20) await sleep(15);
+      const c = new Uint8Array(fullBuf, o, Math.min(CHUNK, fullBuf.byteLength - o));
+      const fr = new Uint8Array(16 + c.length);
+      fr.set(idb);
+      fr.set(c, 16);
+      s.send(fr);
+      const p = Math.floor((Math.min(o + CHUNK, fullBuf.byteLength) / Math.max(1, fullBuf.byteLength)) * 100);
+      if (p !== pct) {
+        pct = p;
+        patch(fid, { pct });
+      }
+    }
+    patch(fid, { pct: 100, ok: true });
+  }
+
+  useEffect(() => {
+    autoR.current = auto;
+    if (!auto || screen !== 'room') return;
+    readText()
+      .then((t) => {
+        last.current = t || '';
+      })
+      .catch(() => { });
+    const id = setInterval(async () => {
+      try {
+        const c = await readText();
+        if (c && c !== last.current) {
+          last.current = c;
+          share(c, false);
+        }
+      } catch { }
+    }, 800);
+    return () => clearInterval(id);
+  }, [auto, screen]);
+
+  const nameOf = (id: string) => (id === 'ALL' ? 'Everyone' : peers.find((p) => p.id === id)?.name ?? 'peer');
+  const pick = (id: string) => {
+    setTarget(id);
+    tgt.current = id;
+  };
+
+  if (screen === 'lobby') {
+    return (
+      <div className="lobby">
+        <h1>ClipRoom</h1>
+        <p
+          className="sub"
+          style={{ cursor: 'pointer', userSelect: 'none' }}
+          title="Click for another one"
+          onClick={() => setTagline((prev) => pickTagline(prev))}
+        >
+          {tagline}
+        </p>
+        <div className="card">
+          <input
+            className="t"
+            placeholder="Your display name"
+            maxLength={16}
+            value={name}
+            onChange={(e) => setName(e.target.value)}
+          />
+          <div className="tabs">
+            <button className={tab === 'host' ? 'on' : ''} onClick={() => setTab('host')}>
+              Host a room
+            </button>
+            <button className={tab === 'join' ? 'on' : ''} onClick={() => setTab('join')}>
+              Join a room
+            </button>
+          </div>
+          {tab === 'host' ? (
+            <>
+              <label className="fmeta row-between">
+                <span>Wi-Fi burst auto-sleep timer (saves battery):</span>
+                <select
+                  className="sel-box"
+                  value={cooldown}
+                  onChange={(e) => setCooldown(Number(e.target.value))}
+                >
+                  <option value={10}>10 sec</option>
+                  <option value={15}>15 sec</option>
+                  <option value={30}>30 sec</option>
+                  <option value={60}>60 sec</option>
+                </select>
+              </label>
+              <button className="btn" disabled={!!busy} onClick={hostRoom}>
+                Host offline room
+              </button>
+            </>
+          ) : (
+            <>
+              <div>
+                {rooms.map((r) => (
+                  <button
+                    key={r.pin + r.source}
+                    className={'net' + (pinIn === r.pin ? ' sel' : '')}
+                    onClick={() => {
+                      setPinIn(r.pin);
+                      setNonceIn(r.burstNonce);
+                    }}
+                  >
+                    <b>{r.ssid}</b> · <small>{r.source} ({r.signal})</small>
+                  </button>
+                ))}
+              </div>
+              <button
+                className="btn ghost"
+                onClick={async () => {
+                  try {
+                    setRooms(await invoke<DiscoveredRoom[]>('scan_rooms'));
+                  } catch {
+                    setRooms([]);
+                  }
+                }}
+              >
+                Scan BLE &amp; Wi-Fi Direct rooms
+              </button>
+              <input
+                className="t mono"
+                inputMode="numeric"
+                maxLength={6}
+                placeholder="6-digit PIN"
+                value={pinIn}
+                onChange={(e) => setPinIn(e.target.value.replace(/\D/g, ''))}
+              />
+              <input
+                className="t mono"
+                placeholder="Host IP"
+                value={hostIp}
+                onChange={(e) => setHostIp(e.target.value)}
+              />
+              <label className="fmeta">
+                <input type="checkbox" checked={skipWifi} onChange={(e) => setSkip(e.target.checked)} /> Already on host
+                network (LAN / skip Wi-Fi join)
+              </label>
+              <button className="btn" disabled={!!busy || pinIn.length !== 6} onClick={joinRoom}>
+                Join room
+              </button>
+            </>
+          )}
+          {busy && <div className="fmeta">{busy}</div>}
+          {err && <div className="err">{err}</div>}
+        </div>
+      </div>
+    );
+  }
+
+  return (
+    <div className="room">
+      <aside className="side">
+        <div className="top">
+          <div className="fmeta">Room PIN</div>
+          <div className="code mono">{pin}</div>
+          {isHost && radio && (
+            <div className="eco-box">
+              <div className={'eco-pill ' + (radio.wifiBurstActive ? 'burst' : 'sleep')}>
+                {radio.wifiBurstActive
+                  ? `Wi-Fi Burst #${radio.burstEpoch} (${radio.secondsRemaining}s)`
+                  : 'BLE Eco Standby (Wi-Fi Off)'}
+              </div>
+              <div className="fmeta mono" style={{ marginTop: 6 }}>
+                {radio.wifiBurstActive ? `SSID: ${radio.ssid}` : 'Hotspot sleeping to save battery'}
+              </div>
+              {radio.wifiBurstActive && radio.passphrase && (
+                <div className="fmeta mono">Key: {radio.passphrase}</div>
+              )}
+              <div className="eco-actions">
+                {radio.wifiBurstActive ? (
+                  <button
+                    className="mini-btn"
+                    onClick={async () => setRadio(await invoke<RadioTelemetry>('sleep_wifi_now'))}
+                  >
+                    Sleep Wi-Fi
+                  </button>
+                ) : (
+                  <button className="mini-btn em" onClick={ensureBurstAwake}>
+                    Wake New SSID
+                  </button>
+                )}
+              </div>
+            </div>
+          )}
+          {!isHost && <div className="fmeta">Connected to host · {hostIp}:8765</div>}
+        </div>
+
+        <div className="peers">
+          <button className={'peer' + (target === 'ALL' ? ' on' : '')} onClick={() => pick('ALL')}>
+            <div className="av">★</div>
+            <div className="pi">
+              <b>Everyone</b>
+              <small>Broadcast to room</small>
+            </div>
+          </button>
+          {peers.map((p) => (
+            <button key={p.id} className={'peer' + (target === p.id ? ' on' : '')} onClick={() => pick(p.id)}>
+              <div className="av">{p.name[0]}</div>
+              <div className="pi">
+                <b>{p.name}</b>
+                <small className="mono">{p.pingMs} ms</small>
+              </div>
+              <span className={'badge ' + p.signal}>{p.signal}</span>
+            </button>
+          ))}
+        </div>
+      </aside>
+
+      <section
+        className={'main' + (drop ? ' drop' : '')}
+        onDragOver={(e) => {
+          e.preventDefault();
+          setDrop(true);
+        }}
+        onDragLeave={() => setDrop(false)}
+        onDrop={(e) => {
+          e.preventDefault();
+          setDrop(false);
+          const f = e.dataTransfer.files[0];
+          if (f) sendFile(f);
+        }}
+      >
+        <div className="head">
+          <h3>Room workspace</h3>
+          <button className={'sw' + (auto ? ' on' : '')} onClick={() => setAuto(!auto)}>
+            Auto-sync clipboard
+            <i />
+          </button>
+          <button className="btn ghost" onClick={leave}>
+            {isHost ? 'Close room' : 'Leave room'}
+          </button>
+        </div>
+
+        <div className="stream">
+          {msgs.map((m) =>
+            m.sys ? (
+              <div key={m.key} className="b sys">
+                {m.text}
+              </div>
+            ) : (
+              <div
+                key={m.key}
+                className={'b' + (m.me ? ' me' : '')}
+                onClick={() => m.text && copySecretAware(m.text, m.secret)}
+              >
+                <div className="who">
+                  {m.me ? `You → ${nameOf(m.to)}` : `${m.from} → ${m.to === 'ALL' ? 'Everyone' : 'You'}`} · {m.t}
+                </div>
+                {m.secret && <div className="lock">Sensitive: clipboard clears after 30 s</div>}
+                {m.text}
+                {m.file && (
+                  <>
+                    <b>{m.file.name}</b>
+                    <div className="bar">
+                      <span style={{ width: m.file.pct + '%' }} />
+                    </div>
+                    <div className="fmeta">
+                      {fmt(m.file.size)} ·{' '}
+                      {m.file.pct < 100
+                        ? m.file.pct + '%'
+                        : m.file.ok === false
+                          ? 'SHA-256 mismatch, discard'
+                          : 'Verified ' + (m.file.sha ?? '')}
+                      {m.file.url && m.file.ok && (
+                        <>
+                          {' '}
+                          ·{' '}
+                          <a href={m.file.url} download={m.file.name} onClick={(e) => e.stopPropagation()}>
+                            Save file
+                          </a>
+                        </>
+                      )}
+                    </div>
+                  </>
+                )}
+              </div>
+            )
+          )}
+          <div ref={endRef} />
+        </div>
+
+        <div className="comp">
+          <div className="tgt">
+            {target === 'ALL' ? (
+              <>
+                Sending to <b>Everyone</b> (wakes Wi-Fi burst on send)
+              </>
+            ) : (
+              <>
+                Direct: only <b>{nameOf(target)}</b> receives this
+              </>
+            )}
+          </div>
+          <div className="row">
+            <button className="ic" title="Attach file" onClick={() => fileIn.current?.click()}>
+              ＋
+            </button>
+            <input
+              ref={fileIn}
+              type="file"
+              hidden
+              onChange={(e) => {
+                const f = e.target.files?.[0];
+                if (f) sendFile(f);
+                e.target.value = '';
+              }}
+            />
+            <input
+              className="t"
+              placeholder="Type or paste code / snippet"
+              value={draft}
+              onChange={(e) => setDraft(e.target.value)}
+              onKeyDown={(e) => e.key === 'Enter' && send()}
+            />
+            <button
+              className={'ic' + (secret ? ' on' : '')}
+              title="Mark as sensitive (30s auto-wipe)"
+              onClick={() => setSecret(!secret)}
+            >
+              🔒
+            </button>
+            <button className="btn" onClick={send}>
+              Send
+            </button>
+          </div>
+        </div>
+      </section>
+      {toast && <div className="toast">{toast}</div>}
+    </div>
+  );
+}

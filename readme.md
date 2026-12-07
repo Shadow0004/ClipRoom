@@ -64,8 +64,6 @@ bash setup.sh
 - [x] Bluetooth LE standby beacons & auto-sleep battery watchdog
 - [x] Chunked file transfers with SHA-256 verification
 - [x] One-click Windows desktop app installer (`setup.bat`)
-- [ ] Android companion app (Tauri v2 Mobile + `WifiNetworkSpecifier` / `LocalOnlyHotspot`)
-- [ ] QR code instant room join
 
 ---
 

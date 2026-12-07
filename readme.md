@@ -57,14 +57,6 @@ bash setup.sh
 
 ---
 
-## 🧹 Uninstalling
-
-Breaking up is hard, but uninstalling is easy:
-* Remove **ClipRoom** anytime from **Windows Settings → Apps → Installed apps**, or
-* Double-click **`uninstall.bat`** to cleanly remove the app, Desktop icon, and Start Menu entry.
-
----
-
 ## 🗺️ Roadmap
 
 - [x] Offline 6-digit PIN rooms over local WebSockets

@@ -581,3 +581,22 @@ button {
         transform: scale(1)
     }
 }
+
+.auto-warn {
+    background: rgba(245, 158, 11, .14);
+    border-bottom: 1px solid rgba(245, 158, 11, .35);
+    color: var(--am);
+    font-size: 12px;
+    padding: 7px 18px;
+}
+
+.img-preview {
+    display: block;
+    max-width: 100%;
+    max-height: 240px;
+    border-radius: 10px;
+    margin-top: 8px;
+    border: 1px solid var(--line);
+    object-fit: contain;
+    background: #000;
+}

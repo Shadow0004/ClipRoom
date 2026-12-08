@@ -12,6 +12,7 @@ type FileInfo = {
   url?: string;
   ok?: boolean;
   err?: string;
+  isImage?: boolean;
 };
 type Msg = {
   key: string;
@@ -21,6 +22,7 @@ type Msg = {
   to: string;
   text?: string;
   secret?: boolean;
+  enc?: boolean;
   file?: FileInfo;
   t: string;
 };
@@ -31,6 +33,7 @@ type RadioTelemetry = {
   bleAvailable: boolean;
   bleStatus: string;
   wifiBurstActive: boolean;
+  alwaysOn: boolean;
   burstEpoch: number;
   ssid: string;
   passphrase: string;
@@ -47,7 +50,7 @@ type DiscoveredRoom = {
   burstActive: boolean;
   burstNonce: string;
 };
-type Incoming = { chunks: Uint8Array[]; got: number; size: number; sha: string; pct: number };
+type Incoming = { chunks: Uint8Array[]; got: number; size: number; sha: string; pct: number; name: string };
 type ConnState = 'connected' | 'reconnecting' | 'disconnected';
 
 const hex = (b: ArrayBuffer | Uint8Array) =>
@@ -55,8 +58,50 @@ const hex = (b: ArrayBuffer | Uint8Array) =>
 const clock = () => new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
 const fmt = (n: number) => (n > 1e6 ? (n / 1e6).toFixed(1) + ' MB' : n > 1e3 ? (n / 1e3).toFixed(0) + ' KB' : n + ' B');
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+const isImgName = (name: string) => /\.(png|jpe?g|gif|webp|bmp|svg)$/i.test(name);
 const CHUNK = 64 * 1024;
-const MAX_FILE_BYTES = 100 * 1024 * 1024; // 100 MB safety ceiling (matches hub.rs)
+const MAX_FILE_BYTES = 500 * 1024 * 1024; // 500 MB transfer limit (matches hub.rs)
+
+// --- End-to-End AES-256-GCM encryption for LAN & Wi-Fi messages ---
+const toB64 = (bytes: Uint8Array) => {
+  let s = '';
+  for (let i = 0; i < bytes.length; i++) s += String.fromCharCode(bytes[i]);
+  return btoa(s);
+};
+const fromB64 = (b64: string) => {
+  const s = atob(b64);
+  const out = new Uint8Array(s.length);
+  for (let i = 0; i < s.length; i++) out[i] = s.charCodeAt(i);
+  return out;
+};
+
+async function deriveRoomKey(pin: string): Promise<CryptoKey | null> {
+  if (!crypto?.subtle?.importKey || !crypto?.subtle?.deriveKey) return null;
+  try {
+    const enc = new TextEncoder();
+    const base = await crypto.subtle.importKey('raw', enc.encode(`cliproom:e2ee:${pin}`), 'PBKDF2', false, ['deriveKey']);
+    return await crypto.subtle.deriveKey(
+      { name: 'PBKDF2', salt: enc.encode('cliproom-salt-v1'), iterations: 100_000, hash: 'SHA-256' },
+      base,
+      { name: 'AES-GCM', length: 256 },
+      false,
+      ['encrypt', 'decrypt']
+    );
+  } catch {
+    return null;
+  }
+}
+
+async function encryptText(key: CryptoKey, plaintext: string): Promise<{ iv: string; ct: string }> {
+  const iv = crypto.getRandomValues(new Uint8Array(12));
+  const ctBuf = await crypto.subtle.encrypt({ name: 'AES-GCM', iv }, key, new TextEncoder().encode(plaintext));
+  return { iv: toB64(iv), ct: toB64(new Uint8Array(ctBuf)) };
+}
+
+async function decryptText(key: CryptoKey, ivB64: string, ctB64: string): Promise<string> {
+  const ptBuf = await crypto.subtle.decrypt({ name: 'AES-GCM', iv: fromB64(ivB64) }, key, fromB64(ctB64));
+  return new TextDecoder().decode(ptBuf);
+}
 
 const TAGLINES = [
   "Clipboard Share: Sharing is caring... unless it's your browser history.",
@@ -128,6 +173,7 @@ export default function App() {
   const [nonceIn, setNonceIn] = useState('');
   const [hostIp, setHostIp] = useState('192.168.137.1');
   const [skipWifi, setSkip] = useState(false);
+  const [alwaysOnPref, setAlwaysOnPref] = useState(false);
   const [rooms, setRooms] = useState<DiscoveredRoom[]>([]);
   const [scanning, setScanning] = useState(false);
   const [busy, setBusy] = useState('');
@@ -154,6 +200,7 @@ export default function App() {
   const isHostR = useRef(false);
   const screenR = useRef<'lobby' | 'room'>('lobby');
   const radioR = useRef<RadioTelemetry | null>(null);
+  const roomKeyR = useRef<CryptoKey | null>(null);
   const inc = useRef(new Map<string, Incoming>());
   const last = useRef('');
   const writingClip = useRef(false);
@@ -184,11 +231,16 @@ export default function App() {
     blobUrls.current = [];
   };
 
+  const stopGuestScan = () => {
+    invoke('stop_scan').catch(() => { });
+  };
+
   useEffect(() => {
     return () => {
       reconnectAbort.current = true;
       if (toastTimer.current) clearTimeout(toastTimer.current);
       revokeAllBlobs();
+      stopGuestScan();
       const s = ws.current;
       if (s) {
         s.onclose = null;
@@ -197,13 +249,13 @@ export default function App() {
     };
   }, []);
 
-  const flash = (t: string) => {
+  const flash = (t: string, ms = 1800) => {
     if (toastTimer.current) clearTimeout(toastTimer.current);
     setToast(t);
     toastTimer.current = setTimeout(() => {
       setToast('');
       toastTimer.current = null;
-    }, 1600);
+    }, ms);
   };
   const add = (m: Omit<Msg, 't'>) => setMsgs((l) => [...l, { ...m, t: clock() }]);
   const sys = (text: string) => add({ key: crypto.randomUUID(), sys: true, to: 'ALL', text });
@@ -235,7 +287,6 @@ export default function App() {
       if (isSecret) {
         setTimeout(async () => {
           try {
-            // Only wipe if the secret is still what's on the clipboard
             if ((await readText()) === text) {
               writingClip.current = true;
               await clear();
@@ -282,6 +333,7 @@ export default function App() {
           ok: sha === f.sha,
           sha: sha.slice(0, 12) + '…',
           url,
+          isImage: isImgName(f.name),
         });
       }
       return;
@@ -295,7 +347,6 @@ export default function App() {
     if (m.type === 'PEER_LIST') {
       const nextPeers = (m.peers as Peer[]).filter((p) => p.id !== me.current);
       setPeers(nextPeers);
-      // Auto-reset DM target if the selected peer left the room
       if (tgt.current !== 'ALL' && !nextPeers.some((p) => p.id === tgt.current)) {
         pick('ALL');
         sys('Selected peer left — switched back to Everyone.');
@@ -305,24 +356,35 @@ export default function App() {
         ws.current.send(JSON.stringify({ type: 'PONG', sentAtEpochMs: m.sentAtEpochMs }));
       }
     } else if (m.type === 'CLIPBOARD_MSG') {
+      let text: string = m.text ?? '';
+      let enc = false;
+      if (m.enc && m.iv && m.ct && roomKeyR.current) {
+        try {
+          text = await decryptText(roomKeyR.current, m.iv, m.ct);
+          enc = true;
+        } catch {
+          text = '[Unable to decrypt message]';
+        }
+      }
       add({
         key: m.msgId,
         from: m.senderName,
         to: m.targetId === 'ALL' ? 'ALL' : 'ME',
-        text: m.text,
+        text,
         secret: m.isSecret,
+        enc,
       });
-      if (autoR.current) {
-        copySecretAware(m.text, m.isSecret).catch(() => { });
+      if (autoR.current && text && !text.startsWith('[Unable to decrypt')) {
+        copySecretAware(text, m.isSecret).catch(() => { });
       }
     } else if (m.type === 'FILE_OFFER') {
       if (m.fileSize > MAX_FILE_BYTES) return;
-      inc.current.set(m.fileId, { chunks: [], got: 0, size: m.fileSize, sha: m.sha256, pct: 0 });
+      inc.current.set(m.fileId, { chunks: [], got: 0, size: m.fileSize, sha: m.sha256, pct: 0, name: m.fileName });
       add({
         key: m.fileId,
         from: m.senderName,
         to: m.targetId === 'ALL' ? 'ALL' : 'ME',
-        file: { name: m.fileName, size: m.fileSize, pct: 0 },
+        file: { name: m.fileName, size: m.fileSize, pct: 0, isImage: isImgName(m.fileName) },
       });
     } else if (m.type === 'FILE_ABORT') {
       inc.current.delete(m.fileId);
@@ -344,10 +406,10 @@ export default function App() {
     for (let attempt = 1; attempt <= 10; attempt++) {
       if (reconnectAbort.current || screenR.current !== 'room') break;
       try {
-        // If using Wi-Fi Direct, check BLE/Wi-Fi for a freshly rotated burst SSID for this roomId
         if (!params.skipWifi && params.roomId) {
           try {
             const found = await invoke<DiscoveredRoom[]>('scan_rooms');
+            stopGuestScan();
             const match = found.find((r) => r.roomId.toUpperCase() === params.roomId.toUpperCase() && r.burstActive);
             if (match && match.burstNonce) {
               await invoke<string>('join_wifi', {
@@ -429,8 +491,9 @@ export default function App() {
     });
   }
 
-  function enter(code: string, host: boolean, note?: string) {
+  async function enter(code: string, host: boolean, note?: string) {
     reconnectAbort.current = false;
+    roomKeyR.current = await deriveRoomKey(code);
     setPin(code);
     setIsHost(host);
     isHostR.current = host;
@@ -444,8 +507,8 @@ export default function App() {
         to: 'ALL',
         t: clock(),
         text: host
-          ? `Room ${code} active. Wi-Fi stays awake while guests are connected and auto-sleeps when alone.`
-          : `Joined room ${code}.`,
+          ? `Room ${code} active (${roomKeyR.current ? 'AES-256-GCM E2EE' : 'local'} · Wi-Fi stays awake 2 min for first guest & while anyone is connected).`
+          : `Joined room ${code}${roomKeyR.current ? ' (AES-256-GCM encrypted)' : ''}.`,
       },
       ...(note ? [{ key: 's1', sys: true, to: 'ALL', t: clock(), text: note }] : []),
     ]);
@@ -455,19 +518,23 @@ export default function App() {
 
   async function hostRoom() {
     setErr('');
+    stopGuestScan();
     setBusy('Starting BLE beacon & initial Wi-Fi Direct burst…');
     nameR.current = name.trim() || 'Host';
     try {
-      const tel = await invoke<RadioTelemetry>('create_room', { cooldownSecs: cooldown });
+      const tel = await invoke<RadioTelemetry>('create_room', {
+        cooldownSecs: cooldown,
+        alwaysOn: alwaysOnPref,
+      });
       setRadio(tel);
       radioR.current = tel;
       await connect('127.0.0.1', tel.pin);
-      enter(
+      await enter(
         tel.pin,
         true,
         tel.apError
           ? `Soft-AP notice: ${tel.apError}`
-          : `Room ID: ${tel.roomId} · SSID: ${tel.ssid} (auto-sleeps after ${tel.cooldownSecs}s idle when alone)`
+          : `Room ID: ${tel.roomId} · SSID: ${tel.ssid}${tel.alwaysOn ? ' (Always On)' : ''}`
       );
     } catch (e) {
       setErr(e instanceof Error ? e.message : String(e));
@@ -487,12 +554,16 @@ export default function App() {
     } catch (e) {
       setRooms([]);
       setErr(e instanceof Error ? e.message : String(e));
+    } finally {
+      // Stop passive BLE watcher right after scan completes to save guest battery
+      stopGuestScan();
+      setScanning(false);
     }
-    setScanning(false);
   }
 
   async function joinRoom() {
     setErr('');
+    stopGuestScan();
     nameR.current = name.trim() || 'Guest';
     const cleanHost = hostIp.trim() || '192.168.137.1';
     const cleanRid = roomIdIn.trim().toUpperCase();
@@ -512,7 +583,7 @@ export default function App() {
         try {
           await connect(cleanHost, pinIn);
           activeJoinParams.current = { host: cleanHost, code: pinIn, roomId: cleanRid, skipWifi };
-          enter(pinIn, false);
+          await enter(pinIn, false);
           setBusy('');
           return;
         } catch (e) {
@@ -532,6 +603,8 @@ export default function App() {
     reconnectAbort.current = true;
     reconnecting.current = false;
     activeJoinParams.current = null;
+    roomKeyR.current = null;
+    stopGuestScan();
     const s = ws.current;
     ws.current = null;
     if (s) {
@@ -549,9 +622,15 @@ export default function App() {
     setMsgs([]);
     setRadio(null);
     radioR.current = null;
+    setAuto(false);
     setConnState('disconnected');
     setScreen('lobby');
     screenR.current = 'lobby';
+  }
+
+  function clearStream() {
+    revokeAllBlobs();
+    setMsgs([{ key: crypto.randomUUID(), sys: true, to: 'ALL', t: clock(), text: 'Cleared local room history.' }]);
   }
 
   async function ensureBurstAwake() {
@@ -579,19 +658,25 @@ export default function App() {
       return false;
     }
     const msgId = crypto.randomUUID();
-    ws.current.send(
-      JSON.stringify({
-        type: 'CLIPBOARD_MSG',
-        msgId,
-        senderId: me.current,
-        senderName: nameR.current,
-        targetId: tgt.current,
-        text,
-        isSecret,
-        timestamp: Date.now(),
-      })
-    );
-    add({ key: msgId, me: true, to: tgt.current, text, secret: isSecret });
+    let payload: Record<string, unknown> = {
+      type: 'CLIPBOARD_MSG',
+      msgId,
+      senderId: me.current,
+      senderName: nameR.current,
+      targetId: tgt.current,
+      isSecret,
+      timestamp: Date.now(),
+    };
+    let enc = false;
+    if (roomKeyR.current) {
+      const { iv, ct } = await encryptText(roomKeyR.current, text);
+      payload = { ...payload, enc: true, iv, ct };
+      enc = true;
+    } else {
+      payload = { ...payload, text };
+    }
+    ws.current.send(JSON.stringify(payload));
+    add({ key: msgId, me: true, to: tgt.current, text, secret: isSecret, enc });
     return true;
   }
 
@@ -624,6 +709,12 @@ export default function App() {
     const sha = hex(await crypto.subtle.digest('SHA-256', fullBuf));
     const idb = crypto.getRandomValues(new Uint8Array(16));
     const fid = hex(idb);
+    const isImage = f.type.startsWith('image/') || isImgName(f.name);
+    let previewUrl: string | undefined;
+    if (isImage) {
+      previewUrl = URL.createObjectURL(new Blob([fullBuf], { type: f.type || 'image/png' }));
+      blobUrls.current.push(previewUrl);
+    }
     s.send(
       JSON.stringify({
         type: 'FILE_OFFER',
@@ -635,7 +726,12 @@ export default function App() {
         sha256: sha,
       })
     );
-    add({ key: fid, me: true, to: tgt.current, file: { name: f.name, size: f.size, pct: 0, sha: sha.slice(0, 12) + '…' } });
+    add({
+      key: fid,
+      me: true,
+      to: tgt.current,
+      file: { name: f.name, size: f.size, pct: 0, sha: sha.slice(0, 12) + '…', isImage, url: previewUrl },
+    });
     let pct = 0;
     for (let o = 0; o === 0 || o < fullBuf.byteLength; o += CHUNK) {
       if (s.readyState !== WebSocket.OPEN) {
@@ -655,6 +751,35 @@ export default function App() {
       }
     }
     patch(fid, { pct: 100, ok: true });
+  }
+
+  function handlePaste(e: React.ClipboardEvent<HTMLInputElement>) {
+    const items = e.clipboardData?.items;
+    if (!items) return;
+    for (let i = 0; i < items.length; i++) {
+      const it = items[i];
+      if (it.type.startsWith('image/')) {
+        const blob = it.getAsFile();
+        if (blob) {
+          e.preventDefault();
+          const ext = it.type.split('/')[1]?.replace('jpeg', 'jpg') || 'png';
+          const stamp = new Date().toTimeString().slice(0, 8).replace(/:/g, '');
+          const imgFile = new File([blob], `screenshot-${stamp}.${ext}`, { type: it.type });
+          sendFile(imgFile);
+          return;
+        }
+      }
+    }
+  }
+
+  function toggleAutoSync() {
+    if (!auto) {
+      setAuto(true);
+      flash('Auto-sync ON: anything you copy (including passwords) is shared with the room', 3200);
+    } else {
+      setAuto(false);
+      flash('Auto-sync OFF');
+    }
   }
 
   useEffect(() => {
@@ -701,7 +826,13 @@ export default function App() {
             onChange={(e) => setName(e.target.value)}
           />
           <div className="tabs">
-            <button className={tab === 'host' ? 'on' : ''} onClick={() => setTab('host')}>
+            <button
+              className={tab === 'host' ? 'on' : ''}
+              onClick={() => {
+                stopGuestScan();
+                setTab('host');
+              }}
+            >
               Host a room
             </button>
             <button className={tab === 'join' ? 'on' : ''} onClick={() => setTab('join')}>
@@ -711,10 +842,11 @@ export default function App() {
           {tab === 'host' ? (
             <>
               <label className="fmeta row-between">
-                <span>Wi-Fi auto-sleep timer (when no guests):</span>
+                <span>Wi-Fi auto-sleep timer (when alone):</span>
                 <select
                   className="sel-box"
                   value={cooldown}
+                  disabled={alwaysOnPref}
                   onChange={(e) => setCooldown(Number(e.target.value))}
                 >
                   <option value={10}>10 sec</option>
@@ -722,6 +854,14 @@ export default function App() {
                   <option value={30}>30 sec</option>
                   <option value={60}>60 sec</option>
                 </select>
+              </label>
+              <label className="fmeta">
+                <input
+                  type="checkbox"
+                  checked={alwaysOnPref}
+                  onChange={(e) => setAlwaysOnPref(e.target.checked)}
+                />{' '}
+                Keep Wi-Fi always on (disable auto-sleep)
               </label>
               <button className="btn" disabled={!!busy} onClick={hostRoom}>
                 Host offline room
@@ -830,9 +970,11 @@ export default function App() {
             <div className="eco-box">
               <div className={'eco-pill ' + (radio.wifiBurstActive ? 'burst' : 'sleep')}>
                 {radio.wifiBurstActive
-                  ? radio.connectedGuests > 0
-                    ? `Wi-Fi Active (${radio.connectedGuests} guest${radio.connectedGuests > 1 ? 's' : ''})`
-                    : `Wi-Fi Burst #${radio.burstEpoch} (${radio.secondsRemaining}s)`
+                  ? radio.alwaysOn
+                    ? 'Wi-Fi Always On'
+                    : radio.connectedGuests > 0
+                      ? `Wi-Fi Active (${radio.connectedGuests} guest${radio.connectedGuests > 1 ? 's' : ''})`
+                      : `Wi-Fi Burst #${radio.burstEpoch} (${radio.secondsRemaining}s)`
                   : 'BLE Eco Standby (Wi-Fi Off)'}
               </div>
               <div className="fmeta mono" style={{ marginTop: 6 }}>
@@ -845,6 +987,16 @@ export default function App() {
                 <div className="fmeta mono">Key: {radio.passphrase}</div>
               )}
               <div className="eco-actions">
+                <button
+                  className={'mini-btn' + (radio.alwaysOn ? ' em' : '')}
+                  onClick={async () => {
+                    const tel = await invoke<RadioTelemetry>('set_wifi_always_on', { enabled: !radio.alwaysOn });
+                    setRadio(tel);
+                    radioR.current = tel;
+                  }}
+                >
+                  {radio.alwaysOn ? 'Always On ✓' : 'Keep On'}
+                </button>
                 {radio.wifiBurstActive ? (
                   <button
                     className="mini-btn"
@@ -862,6 +1014,26 @@ export default function App() {
                   </button>
                 )}
               </div>
+              {!radio.alwaysOn && (
+                <label className="fmeta row-between" style={{ marginTop: 8 }}>
+                  <span>Idle sleep:</span>
+                  <select
+                    className="sel-box"
+                    value={radio.cooldownSecs}
+                    onChange={async (e) => {
+                      const tel = await invoke<RadioTelemetry>('set_burst_cooldown', { seconds: Number(e.target.value) });
+                      setRadio(tel);
+                      radioR.current = tel;
+                    }}
+                  >
+                    <option value={10}>10s</option>
+                    <option value={15}>15s</option>
+                    <option value={30}>30s</option>
+                    <option value={60}>60s</option>
+                    <option value={120}>2m</option>
+                  </select>
+                </label>
+              )}
             </div>
           )}
           {!isHost && (
@@ -917,14 +1089,28 @@ export default function App() {
               {connState === 'reconnecting' ? 'Reconnecting…' : 'Reconnect'}
             </button>
           )}
-          <button className={'sw' + (auto ? ' on' : '')} onClick={() => setAuto(!auto)}>
+          <button
+            className={'sw' + (auto ? ' on' : '')}
+            title="Warning: shares anything you copy (including passwords) while enabled"
+            onClick={toggleAutoSync}
+          >
             Auto-sync clipboard
             <i />
+          </button>
+          <button className="btn ghost" title="Clear local messages" onClick={clearStream}>
+            Clear
           </button>
           <button className="btn ghost" onClick={leave}>
             {isHost ? 'Close room' : 'Leave room'}
           </button>
         </div>
+
+        {auto && (
+          <div className="auto-warn">
+            Auto-sync is active — anything you copy (including passwords) is automatically sent to{' '}
+            <b>{nameOf(target)}</b>.
+          </div>
+        )}
 
         <div className="stream">
           {msgs.map((m) =>
@@ -940,12 +1126,16 @@ export default function App() {
               >
                 <div className="who">
                   {m.me ? `You → ${nameOf(m.to)}` : `${m.from} → ${m.to === 'ALL' ? 'Everyone' : 'You'}`} · {m.t}
+                  {m.enc && ' · E2EE'}
                 </div>
                 {m.secret && <div className="lock">Sensitive: clipboard clears after 30 s</div>}
                 {m.text}
                 {m.file && (
                   <>
                     <b>{m.file.name}</b>
+                    {m.file.isImage && m.file.url && m.file.ok !== false && (
+                      <img className="img-preview" src={m.file.url} alt={m.file.name} />
+                    )}
                     <div className="bar">
                       <span style={{ width: m.file.pct + '%' }} />
                     </div>
@@ -989,7 +1179,7 @@ export default function App() {
             )}
           </div>
           <div className="row">
-            <button className="ic" title="Attach file (max 100 MB)" onClick={() => fileIn.current?.click()}>
+            <button className="ic" title="Attach file (max 500 MB)" onClick={() => fileIn.current?.click()}>
               ＋
             </button>
             <input
@@ -1004,9 +1194,10 @@ export default function App() {
             />
             <input
               className="t"
-              placeholder="Type or paste code / snippet"
+              placeholder="Type, paste code, or Ctrl+V a screenshot"
               value={draft}
               onChange={(e) => setDraft(e.target.value)}
+              onPaste={handlePaste}
               onKeyDown={(e) => e.key === 'Enter' && send()}
             />
             <button

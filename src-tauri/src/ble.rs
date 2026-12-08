@@ -125,17 +125,6 @@ impl BleControlRadio {
         self.available
     }
 
-    pub fn is_scanning(&self) -> bool {
-        #[cfg(windows)]
-        {
-            self.watcher.is_some()
-        }
-        #[cfg(not(windows))]
-        {
-            false
-        }
-    }
-
     pub fn status(&self) -> String {
         self.status_note.clone()
     }
@@ -275,6 +264,14 @@ impl BleControlRadio {
         false
     }
 
+    pub fn stop_scanner(&mut self) {
+        #[cfg(windows)]
+        if let Some(w) = self.watcher.take() {
+            let _ = w.Stop();
+        }
+        self.nearby.lock().unwrap_or_else(|e| e.into_inner()).clear();
+    }
+
     #[cfg(windows)]
     fn stop_publisher(&mut self) {
         if let Some(p) = self.publisher.take() {
@@ -284,13 +281,8 @@ impl BleControlRadio {
 
     pub fn stop_all(&mut self) {
         #[cfg(windows)]
-        {
-            self.stop_publisher();
-            if let Some(w) = self.watcher.take() {
-                let _ = w.Stop();
-            }
-        }
-        self.nearby.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        self.stop_publisher();
+        self.stop_scanner();
         self.status_note = "Stopped".into();
     }
 }

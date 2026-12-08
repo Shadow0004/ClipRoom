@@ -4,11 +4,13 @@ mod softap;
 
 use serde::Serialize;
 use std::sync::{
-    atomic::{AtomicU64, AtomicUsize, Ordering},
+    atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
     Arc, Mutex,
 };
 use std::time::Duration;
 use tokio::{net::TcpListener, sync::watch, task::JoinHandle};
+
+const FIRST_JOIN_GRACE_SECS: u64 = 120; // Keep initial Wi-Fi awake for 2 min so first guest can join easily
 
 struct AppState {
     room: Mutex<Option<ActiveRoom>>,
@@ -33,10 +35,12 @@ struct ActiveRoom {
     burst: Arc<Mutex<BurstState>>,
     last_transfer_ms: Arc<AtomicU64>,
     peer_count: Arc<AtomicUsize>,
+    has_had_guest: Arc<AtomicBool>,
 }
 
 struct BurstState {
     active: bool,
+    always_on: bool,
     epoch: u8,
     nonce: String,
     ssid: String,
@@ -55,6 +59,7 @@ struct RadioTelemetry {
     ble_available: bool,
     ble_status: String,
     wifi_burst_active: bool,
+    always_on: bool,
     burst_epoch: u8,
     ssid: String,
     passphrase: String,
@@ -64,21 +69,31 @@ struct RadioTelemetry {
     connected_guests: usize,
 }
 
+fn effective_cooldown(burst: &BurstState, has_had_guest: bool) -> u64 {
+    if !has_had_guest {
+        burst.cooldown_secs.max(FIRST_JOIN_GRACE_SECS)
+    } else {
+        burst.cooldown_secs
+    }
+}
+
 fn snapshot_telemetry(
     room_id: &str,
     pin: &str,
     burst: &BurstState,
     last_ms: u64,
     peer_count: usize,
+    has_had_guest: bool,
     ble: &ble::BleControlRadio,
 ) -> RadioTelemetry {
     let connected_guests = peer_count.saturating_sub(1);
     let elapsed_secs = hub::now_ms().saturating_sub(last_ms) / 1000;
+    let eff_cd = effective_cooldown(burst, has_had_guest);
     let remaining = if burst.active {
-        if connected_guests > 0 {
-            burst.cooldown_secs
+        if burst.always_on || connected_guests > 0 {
+            eff_cd
         } else {
-            burst.cooldown_secs.saturating_sub(elapsed_secs)
+            eff_cd.saturating_sub(elapsed_secs)
         }
     } else {
         0
@@ -90,6 +105,7 @@ fn snapshot_telemetry(
         ble_available: ble.is_available(),
         ble_status: ble.status(),
         wifi_burst_active: burst.active,
+        always_on: burst.always_on,
         burst_epoch: burst.epoch,
         ssid: burst.ssid.clone(),
         passphrase: burst.passphrase.clone(),
@@ -164,6 +180,7 @@ async fn close_active_async(state: &AppState) {
 #[tauri::command]
 async fn create_room(
     cooldown_secs: Option<u64>,
+    always_on: Option<bool>,
     state: tauri::State<'_, AppState>,
 ) -> Result<RadioTelemetry, String> {
     close_active_async(&state).await;
@@ -177,6 +194,7 @@ async fn create_room(
     let (tx, rx) = watch::channel(false);
     let last_transfer_ms = Arc::new(AtomicU64::new(hub::now_ms()));
     let peer_count = Arc::new(AtomicUsize::new(0));
+    let has_had_guest = Arc::new(AtomicBool::new(false));
     let hub_task = tokio::spawn(hub::run(
         listener,
         pin.clone(),
@@ -187,6 +205,7 @@ async fn create_room(
 
     let burst = Arc::new(Mutex::new(BurstState {
         active: false,
+        always_on: always_on.unwrap_or(false),
         epoch: 0,
         nonce: String::new(),
         ssid: String::new(),
@@ -203,11 +222,13 @@ async fn create_room(
         activate_burst_inner(&room_id, &pin, &mut b, &last_transfer_ms, &mut ble_guard);
     }
 
-    // Battery-saving watchdog: shuts down Wi-Fi Direct Soft-AP ONLY when idle AND no guests are connected
+    // Battery-saving watchdog: stays awake when always_on is enabled, while guests are connected,
+    // or during the 2-minute initial join grace window before the first guest arrives.
     let wd_rid = room_id.clone();
     let wd_burst = burst.clone();
     let wd_last = last_transfer_ms.clone();
     let wd_peers = peer_count.clone();
+    let wd_had_guest = has_had_guest.clone();
     let wd_ble = state.ble.clone();
     let mut wd_stop = rx;
     let wd_task = tokio::spawn(async move {
@@ -215,15 +236,16 @@ async fn create_room(
         loop {
             tokio::select! {
                 _ = interval.tick() => {
-                    // Never drop active guests mid-session
                     if wd_peers.load(Ordering::Relaxed) > 1 {
+                        wd_had_guest.store(true, Ordering::Relaxed);
                         wd_last.store(hub::now_ms(), Ordering::Relaxed);
                         continue;
                     }
                     let mut b = wd_burst.lock().unwrap_or_else(|e| e.into_inner());
-                    if b.active {
+                    if b.active && !b.always_on {
+                        let limit = effective_cooldown(&b, wd_had_guest.load(Ordering::Relaxed));
                         let idle_secs = hub::now_ms().saturating_sub(wd_last.load(Ordering::Relaxed)) / 1000;
-                        if idle_secs >= b.cooldown_secs {
+                        if idle_secs >= limit {
                             let mut ble_guard = wd_ble.lock().unwrap_or_else(|e| e.into_inner());
                             sleep_burst_inner(&wd_rid, &mut b, &mut ble_guard);
                         }
@@ -243,6 +265,7 @@ async fn create_room(
             &b,
             last_transfer_ms.load(Ordering::Relaxed),
             peer_count.load(Ordering::Relaxed),
+            has_had_guest.load(Ordering::Relaxed),
             &ble_guard,
         )
     };
@@ -256,6 +279,7 @@ async fn create_room(
         burst,
         last_transfer_ms,
         peer_count,
+        has_had_guest,
     });
 
     Ok(telemetry)
@@ -280,6 +304,7 @@ fn wake_wifi_burst(state: tauri::State<'_, AppState>) -> Result<RadioTelemetry, 
         &b,
         active.last_transfer_ms.load(Ordering::Relaxed),
         active.peer_count.load(Ordering::Relaxed),
+        active.has_had_guest.load(Ordering::Relaxed),
         &ble_guard,
     ))
 }
@@ -289,6 +314,7 @@ fn sleep_wifi_now(state: tauri::State<'_, AppState>) -> Result<RadioTelemetry, S
     let room_guard = state.room.lock().unwrap_or_else(|e| e.into_inner());
     let active = room_guard.as_ref().ok_or("No active room")?;
     let mut b = active.burst.lock().unwrap_or_else(|e| e.into_inner());
+    b.always_on = false;
     let mut ble_guard = state.ble.lock().unwrap_or_else(|e| e.into_inner());
     sleep_burst_inner(&active.room_id, &mut b, &mut ble_guard);
     Ok(snapshot_telemetry(
@@ -297,6 +323,39 @@ fn sleep_wifi_now(state: tauri::State<'_, AppState>) -> Result<RadioTelemetry, S
         &b,
         active.last_transfer_ms.load(Ordering::Relaxed),
         active.peer_count.load(Ordering::Relaxed),
+        active.has_had_guest.load(Ordering::Relaxed),
+        &ble_guard,
+    ))
+}
+
+#[tauri::command(async)]
+fn set_wifi_always_on(
+    enabled: bool,
+    state: tauri::State<'_, AppState>,
+) -> Result<RadioTelemetry, String> {
+    let room_guard = state.room.lock().unwrap_or_else(|e| e.into_inner());
+    let active = room_guard.as_ref().ok_or("No active room")?;
+    let mut b = active.burst.lock().unwrap_or_else(|e| e.into_inner());
+    b.always_on = enabled;
+    let mut ble_guard = state.ble.lock().unwrap_or_else(|e| e.into_inner());
+    if enabled && !b.active {
+        activate_burst_inner(
+            &active.room_id,
+            &active.pin,
+            &mut b,
+            &active.last_transfer_ms,
+            &mut ble_guard,
+        );
+    } else {
+        active.last_transfer_ms.store(hub::now_ms(), Ordering::Relaxed);
+    }
+    Ok(snapshot_telemetry(
+        &active.room_id,
+        &active.pin,
+        &b,
+        active.last_transfer_ms.load(Ordering::Relaxed),
+        active.peer_count.load(Ordering::Relaxed),
+        active.has_had_guest.load(Ordering::Relaxed),
         &ble_guard,
     ))
 }
@@ -307,6 +366,7 @@ fn set_burst_cooldown(seconds: u64, state: tauri::State<'_, AppState>) -> Result
     let active = room_guard.as_ref().ok_or("No active room")?;
     let mut b = active.burst.lock().unwrap_or_else(|e| e.into_inner());
     b.cooldown_secs = seconds.clamp(5, 300);
+    active.last_transfer_ms.store(hub::now_ms(), Ordering::Relaxed);
     let ble_guard = state.ble.lock().unwrap_or_else(|e| e.into_inner());
     Ok(snapshot_telemetry(
         &active.room_id,
@@ -314,6 +374,7 @@ fn set_burst_cooldown(seconds: u64, state: tauri::State<'_, AppState>) -> Result
         &b,
         active.last_transfer_ms.load(Ordering::Relaxed),
         active.peer_count.load(Ordering::Relaxed),
+        active.has_had_guest.load(Ordering::Relaxed),
         &ble_guard,
     ))
 }
@@ -330,6 +391,7 @@ fn get_radio_telemetry(state: tauri::State<'_, AppState>) -> Option<RadioTelemet
         &b,
         active.last_transfer_ms.load(Ordering::Relaxed),
         active.peer_count.load(Ordering::Relaxed),
+        active.has_had_guest.load(Ordering::Relaxed),
         &ble_guard,
     ))
 }
@@ -339,6 +401,11 @@ async fn close_room(state: tauri::State<'_, AppState>) -> Result<(), String> {
     close_active_async(&state).await;
     let _ = tokio::task::spawn_blocking(softap::cleanup_saved_profiles).await;
     Ok(())
+}
+
+#[tauri::command]
+fn stop_scan(state: tauri::State<'_, AppState>) {
+    state.ble.lock().unwrap_or_else(|e| e.into_inner()).stop_scanner();
 }
 
 #[derive(Serialize)]
@@ -443,9 +510,11 @@ pub fn run() {
             create_room,
             wake_wifi_burst,
             sleep_wifi_now,
+            set_wifi_always_on,
             set_burst_cooldown,
             get_radio_telemetry,
             close_room,
+            stop_scan,
             scan_rooms,
             join_wifi
         ])

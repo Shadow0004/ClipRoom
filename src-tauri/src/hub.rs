@@ -1,5 +1,5 @@
 //! WebSocket hub: PIN auth with 60s lockout expiry, routing, PING/PONG telemetry,
-//! binary file relay with size limits + route cleanup + abort notifications,
+//! binary file relay with 500 MB limit + hijack protection + route cleanup + abort notices,
 //! and guest-aware transfer activity tracking for battery-saving Wi-Fi burst auto-sleep.
 
 use futures_util::{SinkExt, StreamExt};
@@ -19,7 +19,7 @@ use tokio::{
 };
 use tokio_tungstenite::{accept_async, tungstenite::Message};
 
-pub const MAX_FILE_BYTES: u64 = 100 * 1024 * 1024; // 100 MB safety ceiling
+pub const MAX_FILE_BYTES: u64 = 500 * 1024 * 1024; // 500 MB transfer limit
 const LOCKOUT_MS: u64 = 60_000;
 
 struct Peer {
@@ -303,6 +303,18 @@ fn on_text(hub: &Shared, id: &str, t: &str) {
                     return;
                 }
                 if let Some(f) = v["fileId"].as_str() {
+                    // Prevent another peer from hijacking an active broadcast fileId route
+                    if matches!(h.routes.get(f), Some(r) if r.sender_id != id) {
+                        h.send(
+                            id,
+                            txt(json!({
+                                "type": "FILE_REJECT",
+                                "fileId": f,
+                                "reason": "File ID already in use by another peer"
+                            })),
+                        );
+                        return;
+                    }
                     h.routes.insert(
                         f.to_string(),
                         FileRoute {
@@ -338,7 +350,6 @@ fn on_bin(hub: &Shared, id: &str, b: Vec<u8>) {
         Some(route) if route.sender_id == id => {
             route.relayed_bytes = route.relayed_bytes.saturating_add(payload_len);
             if route.relayed_bytes > MAX_FILE_BYTES {
-                // Guard against misreported fileSize
                 (route.target_id.clone(), true)
             } else {
                 (route.target_id.clone(), route.relayed_bytes >= route.expected_bytes)

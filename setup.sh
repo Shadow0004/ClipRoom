@@ -38,9 +38,8 @@ npx tsc --noEmit
 cargo check --manifest-path src-tauri/Cargo.toml
 
 echo "[BUILD] Compiling standalone ClipRoom desktop app..."
-npm run tauri build
-
 if [ "$(uname)" = "Darwin" ]; then
+  npm run tauri build -- --bundles app
   APP_BUNDLE="src-tauri/target/release/bundle/macos/ClipRoom.app"
   if [ -d "$APP_BUNDLE" ]; then
     cp -R "$APP_BUNDLE" /Applications/
@@ -48,6 +47,7 @@ if [ "$(uname)" = "Darwin" ]; then
     open /Applications/ClipRoom.app
   fi
 else
+  npm run tauri build -- --no-bundle
   BIN="src-tauri/target/release/cliproom"
   mkdir -p "$HOME/.local/bin" "$HOME/.local/share/applications" "$HOME/.local/share/icons"
   cp "$BIN" "$HOME/.local/bin/cliproom"

@@ -5,6 +5,12 @@
 
 use sha2::{Digest, Sha256};
 
+#[derive(Clone, Debug)]
+pub struct GuestWifiSession {
+    pub created_profile: String,
+    pub previous_profile: Option<String>,
+}
+
 pub fn generate_room_id() -> String {
     format!("{:04X}", rand::random::<u16>())
 }
@@ -70,7 +76,10 @@ pub fn detect_host_ip(softap_active: bool) -> String {
 }
 
 #[cfg(windows)]
-pub struct SoftAp(Option<windows::Devices::WiFiDirect::WiFiDirectAdvertisementPublisher>);
+pub struct SoftAp {
+    publisher: Option<windows::Devices::WiFiDirect::WiFiDirectAdvertisementPublisher>,
+    _listener: Option<windows::Devices::WiFiDirect::WiFiDirectConnectionListener>,
+}
 #[cfg(windows)]
 unsafe impl Send for SoftAp {}
 
@@ -81,7 +90,10 @@ impl SoftAp {
     pub fn none() -> Self {
         #[cfg(windows)]
         {
-            SoftAp(None)
+            SoftAp {
+                publisher: None,
+                _listener: None,
+            }
         }
         #[cfg(not(windows))]
         {
@@ -91,7 +103,7 @@ impl SoftAp {
 
     pub fn stop(&self) {
         #[cfg(windows)]
-        if let Some(p) = &self.0 {
+        if let Some(p) = &self.publisher {
             let _ = p.Stop();
         }
     }
@@ -99,19 +111,33 @@ impl SoftAp {
 
 #[cfg(windows)]
 pub fn start_burst_ap(room_id: &str, pin: &str, nonce: &str) -> Result<SoftAp, String> {
+    if !is_valid_hex4(room_id) || !is_valid_pin(pin) || !is_valid_hex4(nonce) {
+        return Err("Invalid room parameters for Wi-Fi Direct Soft-AP".into());
+    }
+    start_burst_ap_with_creds(
+        &dynamic_ssid(room_id, nonce),
+        &dynamic_passphrase(room_id, pin, nonce),
+    )
+}
+
+#[cfg(windows)]
+pub fn start_burst_ap_with_creds(ssid: &str, passphrase: &str) -> Result<SoftAp, String> {
     use windows::{
         core::HSTRING,
         Devices::WiFiDirect::{
             WiFiDirectAdvertisementListenStateDiscoverability, WiFiDirectAdvertisementPublisher,
+            WiFiDirectAdvertisementPublisherStatus, WiFiDirectConnectionListener,
         },
         Security::Credentials::PasswordCredential,
     };
 
-    if !is_valid_hex4(room_id) || !is_valid_pin(pin) || !is_valid_hex4(nonce) {
-        return Err("Invalid room parameters for Wi-Fi Direct Soft-AP".into());
+    if ssid.is_empty() || ssid.len() > 32 || passphrase.len() < 8 || passphrase.len() > 63 {
+        return Err("Invalid SSID or WPA2 passphrase length".into());
     }
 
     let map_err = |e: windows::core::Error| e.message().to_string();
+    // Holding a live WiFiDirectConnectionListener keeps the Autonomous Group Owner active on Windows 10/11
+    let listener = WiFiDirectConnectionListener::new().map_err(map_err)?;
     let publisher = WiFiDirectAdvertisementPublisher::new().map_err(map_err)?;
     let ad = publisher.Advertisement().map_err(map_err)?;
 
@@ -121,30 +147,58 @@ pub fn start_burst_ap(room_id: &str, pin: &str, nonce: &str) -> Result<SoftAp, S
 
     let legacy = ad.LegacySettings().map_err(map_err)?;
     legacy.SetIsEnabled(true).map_err(map_err)?;
-    legacy
-        .SetSsid(&HSTRING::from(dynamic_ssid(room_id, nonce)))
-        .map_err(map_err)?;
+    legacy.SetSsid(&HSTRING::from(ssid)).map_err(map_err)?;
 
     let cred = PasswordCredential::new().map_err(map_err)?;
-    cred.SetPassword(&HSTRING::from(dynamic_passphrase(room_id, pin, nonce)))
+    cred.SetPassword(&HSTRING::from(passphrase))
         .map_err(map_err)?;
     legacy.SetPassphrase(&cred).map_err(map_err)?;
 
     publisher.Start().map_err(map_err)?;
-    Ok(SoftAp(Some(publisher)))
+
+    // Briefly verify Windows actually transitioned the Soft-AP to Started (not Aborted)
+    for _ in 0..10 {
+        match publisher.Status() {
+            Ok(WiFiDirectAdvertisementPublisherStatus::Started) => break,
+            Ok(WiFiDirectAdvertisementPublisherStatus::Aborted) => {
+                let _ = publisher.Stop();
+                return Err(
+                    "Wi-Fi Direct Soft-AP aborted by Windows (keep Wi-Fi radio ON; check adapter supports Wi-Fi Direct)."
+                        .into(),
+                );
+            }
+            _ => std::thread::sleep(std::time::Duration::from_millis(50)),
+        }
+    }
+
+    Ok(SoftAp {
+        publisher: Some(publisher),
+        _listener: Some(listener),
+    })
+}
+
+#[cfg(not(windows))]
+pub fn start_burst_ap_with_creds(_ssid: &str, _passphrase: &str) -> Result<SoftAp, String> {
+    Err("Wi-Fi Direct Soft-AP is active on Windows; using local LAN socket on this OS.".into())
 }
 
 #[cfg(not(windows))]
 pub fn start_burst_ap(_room_id: &str, _pin: &str, _nonce: &str) -> Result<SoftAp, String> {
-    Err("Wi-Fi Direct Soft-AP is active on Windows/Android; using local LAN socket on this OS.".into())
+    Err("Wi-Fi Direct Soft-AP is active on Windows; using local LAN socket on this OS.".into())
+}
+
+#[cfg(windows)]
+fn netsh() -> std::process::Command {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    let mut cmd = std::process::Command::new("netsh");
+    cmd.creation_flags(CREATE_NO_WINDOW);
+    cmd
 }
 
 #[cfg(windows)]
 pub fn scan_burst_networks() -> Vec<String> {
-    let Ok(o) = std::process::Command::new("netsh")
-        .args(["wlan", "show", "networks"])
-        .output()
-    else {
+    let Ok(o) = netsh().args(["wlan", "show", "networks"]).output() else {
         return vec![];
     };
     let mut v: Vec<String> = String::from_utf8_lossy(&o.stdout)
@@ -164,29 +218,60 @@ pub fn scan_burst_networks() -> Vec<String> {
 }
 
 #[cfg(windows)]
-pub fn cleanup_saved_profiles() {
-    use std::process::Command;
-    let Ok(o) = Command::new("netsh").args(["wlan", "show", "profiles"]).output() else {
-        return;
-    };
+pub fn current_wifi_profile() -> Option<String> {
+    let o = netsh().args(["wlan", "show", "interfaces"]).output().ok()?;
     for line in String::from_utf8_lossy(&o.stdout).lines() {
-        if let Some((_, name)) = line.split_once(':') {
-            let trimmed = name.trim();
-            if trimmed.starts_with("ClipRoom-") {
-                let _ = Command::new("netsh")
-                    .args(["wlan", "delete", "profile", &format!("name={trimmed}")])
-                    .output();
+        let trimmed = line.trim_start();
+        if trimmed.starts_with("Profile") {
+            if let Some((_, val)) = trimmed.split_once(':') {
+                let p = val.trim();
+                if !p.is_empty() && !p.starts_with("ClipRoom-") {
+                    return Some(p.to_string());
+                }
             }
         }
+    }
+    None
+}
+
+#[cfg(not(windows))]
+pub fn current_wifi_profile() -> Option<String> {
+    None
+}
+
+#[cfg(windows)]
+pub fn delete_profile(name: &str) {
+    if !name.is_empty() {
+        let _ = netsh()
+            .args(["wlan", "delete", "profile", &format!("name={name}")])
+            .output();
     }
 }
 
 #[cfg(not(windows))]
-pub fn cleanup_saved_profiles() {}
+pub fn delete_profile(_name: &str) {}
 
 #[cfg(windows)]
-pub fn join_burst_wifi(room_id: &str, pin: &str, nonce: &str) -> Result<String, String> {
-    use std::process::Command;
+pub fn leave_burst_wifi(session: &GuestWifiSession) {
+    let _ = netsh().args(["wlan", "disconnect"]).output();
+    delete_profile(&session.created_profile);
+    if let Some(prev) = &session.previous_profile {
+        let _ = netsh()
+            .args(["wlan", "connect", &format!("name={prev}")])
+            .output();
+    }
+}
+
+#[cfg(not(windows))]
+pub fn leave_burst_wifi(_session: &GuestWifiSession) {}
+
+#[cfg(windows)]
+pub fn join_burst_wifi(
+    room_id: &str,
+    pin: &str,
+    nonce: &str,
+    prev_session: Option<&GuestWifiSession>,
+) -> Result<(String, GuestWifiSession), String> {
     if !is_valid_pin(pin) {
         return Err("PIN must be 6 digits".into());
     }
@@ -199,7 +284,6 @@ pub fn join_burst_wifi(room_id: &str, pin: &str, nonce: &str) -> Result<String, 
         return Err("Invalid burst nonce".into());
     }
 
-    // Resolve exact (room_id, nonce): if either is missing/standby, scan nearby ClipRoom-* networks
     let (resolved_rid, resolved_nonce) = if clean_rid.is_empty() || clean_nonce.is_empty() || clean_nonce == "0000" {
         let nets = scan_burst_networks();
         let found = nets.into_iter().find_map(|s| {
@@ -227,18 +311,25 @@ pub fn join_burst_wifi(room_id: &str, pin: &str, nonce: &str) -> Result<String, 
         (clean_rid, clean_nonce)
     };
 
+    // Remember the user's normal Wi-Fi network so we can restore it on leave_wifi()
+    let previous_profile = prev_session
+        .and_then(|s| s.previous_profile.clone())
+        .or_else(current_wifi_profile);
+
+    // Clean only the previous session's temporary ClipRoom profile, not unrelated profiles
+    if let Some(prev) = prev_session {
+        delete_profile(&prev.created_profile);
+    }
+
     let ssid = dynamic_ssid(&resolved_rid, &resolved_nonce);
     let key = dynamic_passphrase(&resolved_rid, pin, &resolved_nonce);
-
-    // Prevent Saved Networks clutter by removing stale ClipRoom-* profiles before adding the new one
-    cleanup_saved_profiles();
 
     let xml = format!(
         r#"<?xml version="1.0"?><WLANProfile xmlns="http://www.microsoft.com/networking/WLAN/profile/v1"><name>{ssid}</name><SSIDConfig><SSID><name>{ssid}</name></SSID></SSIDConfig><connectionType>ESS</connectionType><connectionMode>manual</connectionMode><MSM><security><authEncryption><authentication>WPA2PSK</authentication><encryption>AES</encryption><useOneX>false</useOneX></authEncryption><sharedKey><keyType>passPhrase</keyType><protected>false</protected><keyMaterial>{key}</keyMaterial></sharedKey></security></MSM></WLANProfile>"#
     );
     let profile_path = std::env::temp_dir().join(format!("{ssid}.xml"));
     std::fs::write(&profile_path, xml).map_err(|e| e.to_string())?;
-    let add = Command::new("netsh")
+    let add = netsh()
         .args(["wlan", "add", "profile"])
         .arg(format!("filename={}", profile_path.display()))
         .output()
@@ -249,13 +340,18 @@ pub fn join_burst_wifi(room_id: &str, pin: &str, nonce: &str) -> Result<String, 
         let err = String::from_utf8_lossy(&add.stderr).trim().to_string();
         return Err(if !out.is_empty() { out } else { err });
     }
-    let conn = Command::new("netsh")
+    let conn = netsh()
         .args(["wlan", "connect", &format!("name={ssid}")])
         .output()
         .map_err(|e| e.to_string())?;
     if conn.status.success() {
-        Ok(ssid)
+        let session = GuestWifiSession {
+            created_profile: ssid.clone(),
+            previous_profile,
+        };
+        Ok((ssid, session))
     } else {
+        delete_profile(&ssid);
         let out = String::from_utf8_lossy(&conn.stdout).trim().to_string();
         let err = String::from_utf8_lossy(&conn.stderr).trim().to_string();
         Err(if !out.is_empty() { out } else { err })
@@ -263,6 +359,11 @@ pub fn join_burst_wifi(room_id: &str, pin: &str, nonce: &str) -> Result<String, 
 }
 
 #[cfg(not(windows))]
-pub fn join_burst_wifi(_room_id: &str, _pin: &str, _nonce: &str) -> Result<String, String> {
-    Err("Direct Wi-Fi profile join is Windows/Android only. Tick 'Already on host network'.".into())
+pub fn join_burst_wifi(
+    _room_id: &str,
+    _pin: &str,
+    _nonce: &str,
+    _prev_session: Option<&GuestWifiSession>,
+) -> Result<(String, GuestWifiSession), String> {
+    Err("Direct Wi-Fi profile join is Windows only. Tick 'Already on host network'.".into())
 }

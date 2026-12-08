@@ -15,6 +15,7 @@ const FIRST_JOIN_GRACE_SECS: u64 = 120; // Keep initial Wi-Fi awake for 2 min so
 struct AppState {
     room: Mutex<Option<ActiveRoom>>,
     ble: Arc<Mutex<ble::BleControlRadio>>,
+    guest_wifi: Arc<Mutex<Option<softap::GuestWifiSession>>>,
 }
 
 impl Default for AppState {
@@ -22,6 +23,7 @@ impl Default for AppState {
         Self {
             room: Mutex::new(None),
             ble: Arc::new(Mutex::new(ble::BleControlRadio::inactive())),
+            guest_wifi: Arc::new(Mutex::new(None)),
         }
     }
 }
@@ -48,6 +50,8 @@ struct BurstState {
     ap: softap::SoftAp,
     ap_error: Option<String>,
     cooldown_secs: u64,
+    static_ssid: Option<String>,
+    static_key: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -124,29 +128,48 @@ fn activate_burst_inner(
     ble: &mut ble::BleControlRadio,
 ) {
     last_transfer_ms.store(hub::now_ms(), Ordering::Relaxed);
-    if burst.active {
-        return; // Reuse currently awake burst window and reset its cooldown timer
+    // Only skip if the Soft-AP actually started cleanly and is still active
+    if burst.active && burst.ap_error.is_none() {
+        return;
     }
-    // Every time the hotspot turns on, generate a fresh rotating SSID & passphrase
-    burst.epoch = burst.epoch.wrapping_add(1).max(1);
-    let nonce = softap::generate_burst_nonce();
-    let ssid = softap::dynamic_ssid(room_id, &nonce);
-    let passphrase = softap::dynamic_passphrase(room_id, pin, &nonce);
 
-    let (ap, ap_error) = match softap::start_burst_ap(room_id, pin, &nonce) {
-        Ok(a) => (a, None),
-        Err(e) => (softap::SoftAp::none(), Some(e)),
+    let next_epoch = burst.epoch.wrapping_add(1).max(1);
+    let nonce = softap::generate_burst_nonce();
+    let (ssid, passphrase, res) = match (&burst.static_ssid, &burst.static_key) {
+        (Some(ss), Some(sk)) if !ss.is_empty() && sk.len() >= 8 => (
+            ss.clone(),
+            sk.clone(),
+            softap::start_burst_ap_with_creds(ss, sk),
+        ),
+        _ => (
+            softap::dynamic_ssid(room_id, &nonce),
+            softap::dynamic_passphrase(room_id, pin, &nonce),
+            softap::start_burst_ap(room_id, pin, &nonce),
+        ),
     };
 
-    burst.active = true;
-    burst.nonce = nonce.clone();
-    burst.ssid = ssid;
-    burst.passphrase = passphrase;
-    burst.ap = ap;
-    burst.ap_error = ap_error;
-
-    // Broadcast ONLY public room_id + nonce over BLE (never PIN)
-    ble.start_host_beacon(room_id, true, burst.epoch, &nonce);
+    match res {
+        Ok(ap) => {
+            burst.epoch = next_epoch;
+            burst.active = true;
+            burst.nonce = nonce.clone();
+            burst.ssid = ssid;
+            burst.passphrase = passphrase;
+            burst.ap = ap;
+            burst.ap_error = None;
+            ble.start_host_beacon(room_id, true, burst.epoch, &nonce);
+        }
+        Err(e) => {
+            // Keep burst.active = false on failure so Wake New SSID can retry cleanly
+            burst.active = false;
+            burst.nonce.clear();
+            burst.ssid = "Hotspot unavailable (LAN mode active)".into();
+            burst.passphrase.clear();
+            burst.ap = softap::SoftAp::none();
+            burst.ap_error = Some(e);
+            ble.start_host_beacon(room_id, false, burst.epoch, "0000");
+        }
+    }
 }
 
 fn sleep_burst_inner(room_id: &str, burst: &mut BurstState, ble: &mut ble::BleControlRadio) {
@@ -181,6 +204,8 @@ async fn close_active_async(state: &AppState) {
 async fn create_room(
     cooldown_secs: Option<u64>,
     always_on: Option<bool>,
+    static_ssid: Option<String>,
+    static_key: Option<String>,
     state: tauri::State<'_, AppState>,
 ) -> Result<RadioTelemetry, String> {
     close_active_async(&state).await;
@@ -213,6 +238,8 @@ async fn create_room(
         ap: softap::SoftAp::none(),
         ap_error: None,
         cooldown_secs: cooldown_secs.unwrap_or(15).clamp(5, 300),
+        static_ssid,
+        static_key,
     }));
 
     // Start in initial handshake burst so joining peers can authenticate
@@ -338,7 +365,7 @@ fn set_wifi_always_on(
     let mut b = active.burst.lock().unwrap_or_else(|e| e.into_inner());
     b.always_on = enabled;
     let mut ble_guard = state.ble.lock().unwrap_or_else(|e| e.into_inner());
-    if enabled && !b.active {
+    if enabled && (!b.active || b.ap_error.is_some()) {
         activate_burst_inner(
             &active.room_id,
             &active.pin,
@@ -399,7 +426,6 @@ fn get_radio_telemetry(state: tauri::State<'_, AppState>) -> Option<RadioTelemet
 #[tauri::command]
 async fn close_room(state: tauri::State<'_, AppState>) -> Result<(), String> {
     close_active_async(&state).await;
-    let _ = tokio::task::spawn_blocking(softap::cleanup_saved_profiles).await;
     Ok(())
 }
 
@@ -426,7 +452,6 @@ async fn scan_rooms(state: tauri::State<'_, AppState>) -> Result<Vec<DiscoveredR
         g.start_scanner()
     };
 
-    // Give a newly-started passive BLE watcher time to hear nearby beacons without freezing UI
     if just_started {
         tokio::time::sleep(Duration::from_millis(2500)).await;
     }
@@ -452,7 +477,6 @@ async fn scan_rooms(state: tauri::State<'_, AppState>) -> Result<Vec<DiscoveredR
         })
         .collect();
 
-    // Run netsh Wi-Fi scan on a blocking thread pool so UI never freezes
     let wifi_nets = tokio::task::spawn_blocking(softap::scan_burst_networks)
         .await
         .unwrap_or_default();
@@ -493,12 +517,155 @@ async fn join_wifi(
     room_id: Option<String>,
     pin: String,
     nonce: Option<String>,
+    state: tauri::State<'_, AppState>,
 ) -> Result<String, String> {
     let rid = room_id.unwrap_or_default();
     let n = nonce.unwrap_or_default();
-    tokio::task::spawn_blocking(move || softap::join_burst_wifi(&rid, &pin, &n))
-        .await
-        .map_err(|e| format!("Wi-Fi join task failed: {e}"))?
+    let prev = state
+        .guest_wifi
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
+    let (ssid, session) =
+        tokio::task::spawn_blocking(move || softap::join_burst_wifi(&rid, &pin, &n, prev.as_ref()))
+            .await
+            .map_err(|e| format!("Wi-Fi join task failed: {e}"))??;
+    *state.guest_wifi.lock().unwrap_or_else(|e| e.into_inner()) = Some(session);
+    Ok(ssid)
+}
+
+#[tauri::command]
+async fn leave_wifi(state: tauri::State<'_, AppState>) -> Result<(), String> {
+    let session = state
+        .guest_wifi
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .take();
+    if let Some(s) = session {
+        let _ = tokio::task::spawn_blocking(move || softap::leave_burst_wifi(&s)).await;
+    }
+    Ok(())
+}
+
+fn resolve_save_dir(target_dir: Option<&str>) -> std::path::PathBuf {
+    if let Some(d) = target_dir.map(|s| s.trim()).filter(|s| !s.is_empty()) {
+        return std::path::PathBuf::from(d);
+    }
+    let home = std::env::var_os("USERPROFILE")
+        .or_else(|| std::env::var_os("HOME"))
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(std::env::temp_dir);
+    home.join("Downloads").join("ClipRoom")
+}
+
+fn sanitize_filename(name: &str) -> String {
+    let base = std::path::Path::new(name)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("cliproom_file");
+    let cleaned: String = base
+        .chars()
+        .map(|c| match c {
+            '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*' => '_',
+            c if c.is_control() => '_',
+            _ => c,
+        })
+        .collect();
+    if cleaned.trim().is_empty() {
+        "cliproom_file".into()
+    } else {
+        cleaned
+    }
+}
+
+#[tauri::command]
+fn get_default_save_dir() -> String {
+    resolve_save_dir(None).to_string_lossy().to_string()
+}
+
+#[tauri::command]
+async fn save_file_chunk(
+    file_name: String,
+    target_dir: Option<String>,
+    chunk: Vec<u8>,
+    append: bool,
+    resolved_path: Option<String>,
+) -> Result<String, String> {
+    tokio::task::spawn_blocking(move || {
+        use std::io::Write;
+        let path = if append {
+            let p = resolved_path.ok_or("Missing resolved path for append")?;
+            std::path::PathBuf::from(p)
+        } else {
+            let dir = resolve_save_dir(target_dir.as_deref());
+            std::fs::create_dir_all(&dir).map_err(|e| format!("Cannot create folder: {e}"))?;
+            let safe = sanitize_filename(&file_name);
+            let mut candidate = dir.join(&safe);
+            if candidate.exists() {
+                let stem = std::path::Path::new(&safe)
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("file");
+                let ext = std::path::Path::new(&safe)
+                    .extension()
+                    .and_then(|s| s.to_str())
+                    .map(|e| format!(".{e}"))
+                    .unwrap_or_default();
+                for n in 1..1000 {
+                    let alt = dir.join(format!("{stem} ({n}){ext}"));
+                    if !alt.exists() {
+                        candidate = alt;
+                        break;
+                    }
+                }
+            }
+            candidate
+        };
+
+        let mut f = std::fs::OpenOptions::new()
+            .create(true)
+            .write(true)
+            .append(append)
+            .truncate(!append)
+            .open(&path)
+            .map_err(|e| format!("Cannot open file for writing: {e}"))?;
+        f.write_all(&chunk).map_err(|e| format!("Write failed: {e}"))?;
+        Ok(path.to_string_lossy().to_string())
+    })
+    .await
+    .map_err(|e| format!("Save task failed: {e}"))?
+}
+
+#[tauri::command]
+async fn open_save_dir(target_dir: Option<String>) -> Result<(), String> {
+    tokio::task::spawn_blocking(move || {
+        let dir = resolve_save_dir(target_dir.as_deref());
+        std::fs::create_dir_all(&dir).map_err(|e| format!("Cannot create folder: {e}"))?;
+        #[cfg(windows)]
+        {
+            std::process::Command::new("explorer")
+                .arg(&dir)
+                .spawn()
+                .map_err(|e| format!("Cannot open Explorer: {e}"))?;
+        }
+        #[cfg(target_os = "macos")]
+        {
+            std::process::Command::new("open")
+                .arg(&dir)
+                .spawn()
+                .map_err(|e| format!("Cannot open Finder: {e}"))?;
+        }
+        #[cfg(all(unix, not(target_os = "macos")))]
+        {
+            std::process::Command::new("xdg-open")
+                .arg(&dir)
+                .spawn()
+                .map_err(|e| format!("Cannot open folder: {e}"))?;
+        }
+        Ok(())
+    })
+    .await
+    .map_err(|e| format!("Open folder task failed: {e}"))?
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -516,7 +683,11 @@ pub fn run() {
             close_room,
             stop_scan,
             scan_rooms,
-            join_wifi
+            join_wifi,
+            leave_wifi,
+            get_default_save_dir,
+            save_file_chunk,
+            open_save_dir
         ])
         .run(tauri::generate_context!())
         .expect("error while running ClipRoom");

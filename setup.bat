@@ -129,6 +129,7 @@ echo.
 taskkill /F /IM cliproom.exe >nul 2>nul
 set "INSTALLED_EXE="
 set "NSIS_INSTALLER="
+if exist "src-tauri\target\release\cliproom.exe" del /f /q "src-tauri\target\release\cliproom.exe" >nul 2>nul
 
 call npm run tauri build -- --bundles nsis
 if not errorlevel 1 (

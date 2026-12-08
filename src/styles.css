@@ -600,3 +600,46 @@ button {
     object-fit: contain;
     background: #000;
 }
+.gear-btn {
+    position: fixed;
+    top: 18px;
+    right: 22px;
+    width: 40px;
+    height: 40px;
+    border-radius: 12px;
+    border: 1px solid var(--line);
+    background: var(--panel);
+    display: grid;
+    place-items: center;
+    font-size: 18px;
+    transition: border-color .2s ease;
+}
+
+.gear-btn:hover {
+    border-color: var(--em);
+}
+
+.settings-card {
+    text-align: left;
+    max-width: 500px;
+}
+
+.self-peer {
+    cursor: default;
+    border: 1px dashed var(--line);
+    margin-bottom: 8px;
+}
+
+.self-peer:hover {
+    background: none;
+}
+
+.inline-act {
+    background: none;
+    border: 0;
+    padding: 0;
+    color: var(--em);
+    font-weight: 600;
+    text-decoration: underline;
+    text-underline-offset: 2px;
+}

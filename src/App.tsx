@@ -1,9 +1,11 @@
+import { Sha256 } from './sha256';
+import { openSink, freeSpace, purgeStore, type Sink } from './diskstore';
 import { useEffect, useRef, useState } from 'react';
 import { invoke } from '@tauri-apps/api/core';
 import { readText, writeText, clear } from '@tauri-apps/plugin-clipboard-manager';
 
 type Sig = 'High' | 'Mid' | 'Low';
-type Peer = { id: string; name: string; pingMs: number; signal: Sig };
+type Peer = { id: string; name: string; pingMs: number; signal: Sig; web?: boolean };
 type FileInfo = {
   name: string;
   size: number;
@@ -13,6 +15,7 @@ type FileInfo = {
   ok?: boolean;
   err?: string;
   isImage?: boolean;
+  delivered?: boolean;
 };
 type Msg = {
   key: string;
@@ -50,7 +53,10 @@ type DiscoveredRoom = {
   burstActive: boolean;
   burstNonce: string;
 };
-type Incoming = { chunks: Uint8Array[]; got: number; size: number; sha: string; pct: number; name: string };
+type Incoming = {
+  got: number; size: number; pct: number; name: string; from: string;
+  sink: Sink; hasher: Sha256; expect: string; local: string; full: boolean; file?: Blob;
+};
 type ConnState = 'connected' | 'reconnecting' | 'disconnected';
 
 const hex = (b: ArrayBuffer | Uint8Array) =>
@@ -60,7 +66,9 @@ const fmt = (n: number) => (n > 1e6 ? (n / 1e6).toFixed(1) + ' MB' : n > 1e3 ? (
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 const isImgName = (name: string) => /\.(png|jpe?g|gif|webp|bmp|svg)$/i.test(name);
 const CHUNK = 64 * 1024;
-const MAX_FILE_BYTES = 500 * 1024 * 1024; // 500 MB transfer limit (matches hub.rs)
+const MAX_FILE_BYTES = 64 * 1024 * 1024 * 1024; // 64 GB sanity cap (matches hub.rs); real limit = free disk space
+const IMG_PREVIEW_MAX = 25 * 1024 * 1024; // only preview small images
+const READ_CHUNK = 1 << 20; // stream the source file in 1 MB reads
 
 // --- End-to-End AES-256-GCM encryption for LAN & Wi-Fi messages ---
 const toB64 = (bytes: Uint8Array) => {
@@ -134,6 +142,7 @@ function pickTagline(exclude?: string): string {
   return next;
 }
 
+const APP_VERSION = "0.4.2";
 const DEV_NAME = "Arijeet";
 
 const SANSKRIT_JOKES = [
@@ -167,13 +176,19 @@ export default function App() {
   const [tagline, setTagline] = useState(() => pickTagline());
   const [egg, setEgg] = useState<string | null>(null);
   const [tab, setTab] = useState<'host' | 'join'>('host');
-  const [name, setName] = useState('');
+  const [rememberName, setRememberName] = useState(() => localStorage.getItem('cliproom_remember_name') === '1');
+  const [name, setName] = useState(() =>
+    localStorage.getItem('cliproom_remember_name') === '1'
+      ? localStorage.getItem('cliproom_saved_name') ?? ''
+      : ''
+  );
   const [roomIdIn, setRoomIdIn] = useState('');
   const [pinIn, setPinIn] = useState('');
   const [nonceIn, setNonceIn] = useState('');
   const [hostIp, setHostIp] = useState('192.168.137.1');
   const [skipWifi, setSkip] = useState(false);
   const [alwaysOnPref, setAlwaysOnPref] = useState(false);
+  const [staticWifi, setStaticWifi] = useState(() => localStorage.getItem('cliproom_static_wifi') !== '0');
   const [rooms, setRooms] = useState<DiscoveredRoom[]>([]);
   const [scanning, setScanning] = useState(false);
   const [busy, setBusy] = useState('');
@@ -183,6 +198,10 @@ export default function App() {
   const [isHost, setIsHost] = useState(false);
   const [pin, setPin] = useState('');
   const [peers, setPeers] = useState<Peer[]>([]);
+  const [mePeer, setMePeer] = useState<Peer | null>(null);
+  const [showSettings, setShowSettings] = useState(false);
+  const [saveDir, setSaveDir] = useState(() => localStorage.getItem('cliproom_save_dir') ?? '');
+  const [defaultSaveDir, setDefaultSaveDir] = useState('');
   const [msgs, setMsgs] = useState<Msg[]>([]);
   const [target, setTarget] = useState('ALL');
   const [auto, setAuto] = useState(false);
@@ -205,8 +224,16 @@ export default function App() {
   const last = useRef('');
   const writingClip = useRef(false);
   const blobUrls = useRef<string[]>([]);
+  const fileBlobs = useRef(new Map<string, Blob>());
+  const frameQ = useRef<Promise<void>>(Promise.resolve());
+  const hasWebPeer = useRef(false);
+  useEffect(() => {
+    void purgeStore(); // clear leftovers from a previous crashed session
+    invoke<string>('get_default_save_dir').then((d) => setDefaultSaveDir(d)).catch(() => { });
+  }, []);
   const toastTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const reconnectAbort = useRef(false);
+  const connGen = useRef(0);
   const reconnecting = useRef(false);
   const activeJoinParams = useRef<{ host: string; code: string; roomId: string; skipWifi: boolean } | null>(null);
   const fileIn = useRef<HTMLInputElement>(null);
@@ -308,33 +335,62 @@ export default function App() {
     tgt.current = id;
   };
 
+  // A received file is complete once all bytes are on disk AND the sender's hash (FILE_DONE) has arrived.
+  function finishIncoming(id: string, f: Incoming) {
+    if (!f.full || !f.file) return;
+    if (!f.expect) {
+      patch(id, { pct: 99 });
+      return;
+    }
+    inc.current.delete(id);
+    const verified = f.local === f.expect;
+    if (ws.current?.readyState === WebSocket.OPEN && f.from) {
+      ws.current.send(JSON.stringify({ type: 'FILE_ACK', fileId: id, targetId: f.from, ok: verified }));
+    }
+    fileBlobs.current.set(id, f.file);
+    const url = URL.createObjectURL(f.file);
+    blobUrls.current.push(url);
+    patch(id, {
+      pct: 100,
+      ok: verified,
+      sha: f.local.slice(0, 12) + '…',
+      url,
+      isImage: isImgName(f.name) && f.size <= IMG_PREVIEW_MAX,
+    });
+  }
+
+  function enqueueFrame(d: string | ArrayBuffer) {
+    // Process frames strictly in order, so async work (decrypt, opening disk files) never reorders chunks.
+    frameQ.current = frameQ.current.then(() => onFrame(d)).catch(() => { });
+  }
+
   async function onFrame(d: string | ArrayBuffer) {
     if (typeof d !== 'string') {
       const u = new Uint8Array(d);
       if (u.length < 16) return;
-      const id = hex(u.slice(0, 16));
+      const id = hex(u.subarray(0, 16));
       const f = inc.current.get(id);
       if (!f) return;
-      f.chunks.push(u.slice(16));
-      f.got += u.length - 16;
-      const pct = f.size ? Math.min(100, Math.floor((f.got / f.size) * 100)) : 100;
+      const data = u.subarray(16);
+      f.hasher.update(data);
+      f.sink.write(data);
+      f.got += data.length;
+      const pct = f.size ? Math.min(99, Math.floor((f.got / f.size) * 100)) : 99;
       if (pct !== f.pct) {
         f.pct = pct;
         patch(id, { pct });
       }
-      if (f.got >= f.size) {
-        inc.current.delete(id);
-        const blob = new Blob(f.chunks as BlobPart[]);
-        const sha = hex(await crypto.subtle.digest('SHA-256', await blob.arrayBuffer()));
-        const url = URL.createObjectURL(blob);
-        blobUrls.current.push(url);
-        patch(id, {
-          pct: 100,
-          ok: sha === f.sha,
-          sha: sha.slice(0, 12) + '…',
-          url,
-          isImage: isImgName(f.name),
-        });
+      if (f.got >= f.size && !f.full) {
+        f.full = true;
+        f.local = f.hasher.hex();
+        try {
+          f.file = await f.sink.finish();
+        } catch {
+          inc.current.delete(id);
+          patch(id, { ok: false, err: 'Disk write failed (is the disk full?)' });
+          return;
+        }
+        finishIncoming(id, f);
       }
       return;
     }
@@ -345,8 +401,15 @@ export default function App() {
       return;
     }
     if (m.type === 'PEER_LIST') {
-      const nextPeers = (m.peers as Peer[]).filter((p) => p.id !== me.current);
+      const allPeers = m.peers as Peer[];
+      setMePeer(allPeers.find((p) => p.id === me.current) ?? null);
+      const nextPeers = allPeers.filter((p) => p.id !== me.current);
       setPeers(nextPeers);
+      const webNow = nextPeers.some((p) => p.web);
+      if (webNow && !hasWebPeer.current) {
+        sys('A phone-browser guest joined. Text is sent unencrypted while they are in the room (their browser cannot do AES here).');
+      }
+      hasWebPeer.current = webNow;
       if (tgt.current !== 'ALL' && !nextPeers.some((p) => p.id === tgt.current)) {
         pick('ALL');
         sys('Selected peer left — switched back to Everyone.');
@@ -379,14 +442,37 @@ export default function App() {
       }
     } else if (m.type === 'FILE_OFFER') {
       if (m.fileSize > MAX_FILE_BYTES) return;
-      inc.current.set(m.fileId, { chunks: [], got: 0, size: m.fileSize, sha: m.sha256, pct: 0, name: m.fileName });
+      const key = m.fileId as string;
       add({
-        key: m.fileId,
+        key,
         from: m.senderName,
         to: m.targetId === 'ALL' ? 'ALL' : 'ME',
-        file: { name: m.fileName, size: m.fileSize, pct: 0, isImage: isImgName(m.fileName) },
+        file: { name: m.fileName, size: m.fileSize, pct: 0, isImage: isImgName(m.fileName) && m.fileSize <= IMG_PREVIEW_MAX },
       });
+      const free = await freeSpace();
+      if (free !== null && free < m.fileSize * 1.02 + 50 * 1024 * 1024) {
+        patch(key, { ok: false, err: `Not enough free disk space (${Math.floor(free / 1048576)} MB available)` });
+        return;
+      }
+      const sink = await openSink(key);
+      inc.current.set(key, {
+        got: 0, size: m.fileSize, pct: 0, name: m.fileName, from: m.senderId, sink,
+        hasher: new Sha256(), expect: m.sha256 || '', local: '', full: false,
+      });
+    } else if (m.type === 'FILE_DONE') {
+      const f = inc.current.get(m.fileId);
+      if (f && m.senderId === f.from) {
+        f.expect = m.sha256;
+        finishIncoming(m.fileId, f);
+      }
+    } else if (m.type === 'FILE_ACK') {
+      if (m.ok) {
+        patch(m.fileId, { ok: true, delivered: true });
+      } else {
+        patch(m.fileId, { ok: false, err: 'Recipient SHA-256 mismatch' });
+      }
     } else if (m.type === 'FILE_ABORT') {
+      inc.current.get(m.fileId)?.sink.abort();
       inc.current.delete(m.fileId);
       patch(m.fileId, { ok: false, err: m.reason || 'Transfer interrupted' });
     } else if (m.type === 'FILE_REJECT') {
@@ -441,17 +527,27 @@ export default function App() {
     }
   }
 
-  function connect(host: string, code: string): Promise<void> {
+  async function connect(host: string, code: string): Promise<void> {
+    // Derive encryption key BEFORE opening WebSocket so early messages never arrive before key is ready
+    roomKeyR.current = await deriveRoomKey(code);
+    const myGen = ++connGen.current;
     return new Promise((res, rej) => {
       const s = new WebSocket(`ws://${host}:8765`);
       s.binaryType = 'arraybuffer';
       let ok = false;
-      s.onopen = () =>
+      s.onopen = () => {
+        if (connGen.current !== myGen) {
+          s.close();
+          rej(new Error('Connection cancelled'));
+          return;
+        }
         s.send(JSON.stringify({ type: 'AUTH_JOIN', roomCode: code, peerId: '', displayName: nameR.current }));
+      };
       s.onerror = () => {
         if (!ok) rej(new Error('Cannot reach the host'));
       };
       s.onclose = () => {
+        if (connGen.current !== myGen) return;
         if (ok) {
           if (ws.current === s) ws.current = null;
           setConnState('disconnected');
@@ -465,6 +561,7 @@ export default function App() {
         }
       };
       s.onmessage = (e) => {
+        if (connGen.current !== myGen) return;
         if (!ok && typeof e.data === 'string') {
           let m: Record<string, any>;
           try {
@@ -473,6 +570,10 @@ export default function App() {
             return;
           }
           if (m.type === 'AUTH_OK') {
+            if (connGen.current !== myGen) {
+              s.close();
+              return;
+            }
             ok = true;
             me.current = m.peerId;
             ws.current = s;
@@ -486,7 +587,7 @@ export default function App() {
             return;
           }
         }
-        onFrame(e.data);
+        enqueueFrame(e.data);
       };
     });
   }
@@ -522,9 +623,23 @@ export default function App() {
     setBusy('Starting BLE beacon & initial Wi-Fi Direct burst…');
     nameR.current = name.trim() || 'Host';
     try {
+      let staticSsid: string | null = null;
+      let staticKey: string | null = null;
+      if (staticWifi) {
+        staticSsid = localStorage.getItem('cliproom_static_ssid');
+        staticKey = localStorage.getItem('cliproom_static_key');
+        if (!staticSsid || !staticKey || staticKey.length < 8) {
+          staticSsid = `ClipRoom-${hex(crypto.getRandomValues(new Uint8Array(2))).toUpperCase()}`;
+          staticKey = hex(crypto.getRandomValues(new Uint8Array(8)));
+          localStorage.setItem('cliproom_static_ssid', staticSsid);
+          localStorage.setItem('cliproom_static_key', staticKey);
+        }
+      }
       const tel = await invoke<RadioTelemetry>('create_room', {
         cooldownSecs: cooldown,
         alwaysOn: alwaysOnPref,
+        staticSsid,
+        staticKey,
       });
       setRadio(tel);
       radioR.current = tel;
@@ -600,8 +715,10 @@ export default function App() {
   }
 
   async function leave() {
+    connGen.current += 1;
     reconnectAbort.current = true;
     reconnecting.current = false;
+    const wasDirectGuest = !isHostR.current && activeJoinParams.current && !activeJoinParams.current.skipWifi;
     activeJoinParams.current = null;
     roomKeyR.current = null;
     stopGuestScan();
@@ -615,9 +732,18 @@ export default function App() {
       try {
         await invoke('close_room');
       } catch { }
+    } else if (wasDirectGuest) {
+      try {
+        await invoke('leave_wifi');
+      } catch { }
     }
+    inc.current.forEach((f) => f.sink.abort());
     inc.current.clear();
+    fileBlobs.current.clear();
     revokeAllBlobs();
+    setMePeer(null);
+    void purgeStore();
+    hasWebPeer.current = false;
     setPeers([]);
     setMsgs([]);
     setRadio(null);
@@ -629,6 +755,7 @@ export default function App() {
   }
 
   function clearStream() {
+    fileBlobs.current.clear();
     revokeAllBlobs();
     setMsgs([{ key: crypto.randomUUID(), sys: true, to: 'ALL', t: clock(), text: 'Cleared local room history.' }]);
   }
@@ -668,7 +795,7 @@ export default function App() {
       timestamp: Date.now(),
     };
     let enc = false;
-    if (roomKeyR.current) {
+    if (roomKeyR.current && !hasWebPeer.current) {
       const { iv, ct } = await encryptText(roomKeyR.current, text);
       payload = { ...payload, enc: true, iv, ct };
       enc = true;
@@ -697,7 +824,7 @@ export default function App() {
       return;
     }
     if (f.size > MAX_FILE_BYTES) {
-      flash(`File too large (max ${MAX_FILE_BYTES / (1024 * 1024)} MB)`);
+      flash(`File too large (max ${MAX_FILE_BYTES / 1024 ** 3} GB)`);
       return;
     }
     await ensureBurstAwake();
@@ -705,52 +832,138 @@ export default function App() {
       flash('Connection lost before transfer started');
       return;
     }
-    const fullBuf = await f.arrayBuffer();
-    const sha = hex(await crypto.subtle.digest('SHA-256', fullBuf));
     const idb = crypto.getRandomValues(new Uint8Array(16));
     const fid = hex(idb);
-    const isImage = f.type.startsWith('image/') || isImgName(f.name);
+    const tg = tgt.current;
+    const isImage = (f.type.startsWith('image/') || isImgName(f.name)) && f.size <= IMG_PREVIEW_MAX;
     let previewUrl: string | undefined;
+    fileBlobs.current.set(fid, f);
     if (isImage) {
-      previewUrl = URL.createObjectURL(new Blob([fullBuf], { type: f.type || 'image/png' }));
+      previewUrl = URL.createObjectURL(f); // a File is already a Blob: no copy in memory
       blobUrls.current.push(previewUrl);
     }
+    // The hash is computed while streaming and sent afterwards in FILE_DONE: no memory spike, no extra pass.
     s.send(
       JSON.stringify({
         type: 'FILE_OFFER',
         fileId: fid,
         senderName: nameR.current,
-        targetId: tgt.current,
+        targetId: tg,
         fileName: f.name,
         fileSize: f.size,
-        sha256: sha,
+        sha256: '',
       })
     );
-    add({
-      key: fid,
-      me: true,
-      to: tgt.current,
-      file: { name: f.name, size: f.size, pct: 0, sha: sha.slice(0, 12) + '…', isImage, url: previewUrl },
-    });
-    let pct = 0;
-    for (let o = 0; o === 0 || o < fullBuf.byteLength; o += CHUNK) {
-      if (s.readyState !== WebSocket.OPEN) {
-        patch(fid, { ok: false, err: 'Disconnected mid-transfer' });
-        return;
-      }
-      while (s.bufferedAmount > 1 << 20) await sleep(15);
-      const c = new Uint8Array(fullBuf, o, Math.min(CHUNK, fullBuf.byteLength - o));
-      const fr = new Uint8Array(16 + c.length);
+    add({ key: fid, me: true, to: tg, file: { name: f.name, size: f.size, pct: 0, isImage, url: previewUrl } });
+    const hasher = new Sha256();
+    const frame = (part: Uint8Array) => {
+      const fr = new Uint8Array(16 + part.length);
       fr.set(idb);
-      fr.set(c, 16);
+      fr.set(part, 16);
       s.send(fr);
-      const p = Math.floor((Math.min(o + CHUNK, fullBuf.byteLength) / Math.max(1, fullBuf.byteLength)) * 100);
-      if (p !== pct) {
-        pct = p;
+    };
+    if (f.size === 0) frame(new Uint8Array(0));
+    let sent = 0;
+    let pct = -1;
+    for (let o = 0; o < f.size; o += READ_CHUNK) {
+      const big = new Uint8Array(await f.slice(o, o + READ_CHUNK).arrayBuffer());
+      hasher.update(big);
+      for (let p = 0; p < big.length; p += CHUNK) {
+        if (s.readyState !== WebSocket.OPEN) {
+          patch(fid, { ok: false, err: 'Disconnected mid-transfer' });
+          return;
+        }
+        while (s.bufferedAmount > 256 * 1024) await sleep(10);
+        const part = big.subarray(p, p + CHUNK);
+        frame(part);
+        sent += part.length;
+      }
+      const np = Math.floor((sent / Math.max(1, f.size)) * 100);
+      if (np !== pct) {
+        pct = np;
         patch(fid, { pct });
       }
     }
-    patch(fid, { pct: 100, ok: true });
+    if (s.readyState !== WebSocket.OPEN) {
+      patch(fid, { ok: false, err: 'Disconnected before finishing' });
+      return;
+    }
+    const sha = hasher.hex();
+    s.send(JSON.stringify({ type: 'FILE_DONE', fileId: fid, targetId: tg, sha256: sha }));
+    patch(fid, { pct: 100, ok: true, delivered: false, sha: sha.slice(0, 12) + '…' });
+  }
+
+  async function saveReceivedFile(fileId: string, fileName: string) {
+    const blob = fileBlobs.current.get(fileId);
+    if (!blob) {
+      flash('File data no longer in session');
+      return;
+    }
+    try {
+      flash('Saving file…');
+      let savedPath: string | null = null;
+      const SLICE = 1 << 20; // 1 MB chunks to avoid IPC spike
+      if (blob.size === 0) {
+        savedPath = await invoke<string>('save_file_chunk', {
+          fileName,
+          targetDir: saveDir.trim() || null,
+          chunk: [],
+          append: false,
+          resolvedPath: null,
+        });
+      } else {
+        for (let off = 0; off < blob.size; off += SLICE) {
+          const arr = new Uint8Array(await blob.slice(off, off + SLICE).arrayBuffer());
+          savedPath = await invoke<string>('save_file_chunk', {
+            fileName,
+            targetDir: saveDir.trim() || null,
+            chunk: Array.from(arr),
+            append: off > 0,
+            resolvedPath: savedPath,
+          });
+        }
+      }
+      flash(`Saved to ${savedPath}`, 3800);
+    } catch (e) {
+      flash(`Save failed: ${e instanceof Error ? e.message : String(e)}`, 3200);
+    }
+  }
+
+  async function copyImageToClipboard(fileId: string) {
+    const blob = fileBlobs.current.get(fileId);
+    if (!blob) {
+      flash('Image data unavailable');
+      return;
+    }
+    try {
+      let pngBlob = blob;
+      if (blob.type !== 'image/png') {
+        const img = new Image();
+        const tmpUrl = URL.createObjectURL(blob);
+        try {
+          await new Promise<void>((res, rej) => {
+            img.onload = () => res();
+            img.onerror = () => rej(new Error('Image decode failed'));
+            img.src = tmpUrl;
+          });
+          const canvas = document.createElement('canvas');
+          canvas.width = img.naturalWidth || img.width;
+          canvas.height = img.naturalHeight || img.height;
+          const ctx = canvas.getContext('2d');
+          if (!ctx) throw new Error('Canvas unavailable');
+          ctx.drawImage(img, 0, 0);
+          pngBlob = await new Promise<Blob>((res, rej) =>
+            canvas.toBlob((b) => (b ? res(b) : rej(new Error('PNG encode failed'))), 'image/png')
+          );
+        } finally {
+          URL.revokeObjectURL(tmpUrl);
+        }
+      }
+      await navigator.clipboard.write([new ClipboardItem({ 'image/png': pngBlob })]);
+      flash('Image copied to clipboard');
+    } catch (e) {
+      flash(`Copy image failed: ${e instanceof Error ? e.message : String(e)}`, 2800);
+    }
   }
 
   function handlePaste(e: React.ClipboardEvent<HTMLInputElement>) {
@@ -795,8 +1008,9 @@ export default function App() {
       try {
         const c = await readText();
         if (!writingClip.current && c && c !== last.current) {
-          last.current = c;
-          share(c, false);
+          if (await share(c, false)) {
+            last.current = c;
+          }
         }
       } catch { }
     }, 800);
@@ -808,6 +1022,14 @@ export default function App() {
   if (screen === 'lobby') {
     return (
       <div className="lobby">
+        <button
+          type="button"
+          className="gear-btn"
+          title="Storage & App Settings"
+          onClick={() => setShowSettings(true)}
+        >
+          ⚙️
+        </button>
         <h1>ClipRoom</h1>
         <p
           className="sub"
@@ -823,8 +1045,30 @@ export default function App() {
             placeholder="Your display name"
             maxLength={16}
             value={name}
-            onChange={(e) => setName(e.target.value)}
+            onChange={(e) => {
+              const v = e.target.value;
+              setName(v);
+              if (rememberName) localStorage.setItem('cliproom_saved_name', v);
+            }}
           />
+          <label className="fmeta">
+            <input
+              type="checkbox"
+              checked={rememberName}
+              onChange={(e) => {
+                const checked = e.target.checked;
+                setRememberName(checked);
+                if (checked) {
+                  localStorage.setItem('cliproom_remember_name', '1');
+                  localStorage.setItem('cliproom_saved_name', name);
+                } else {
+                  localStorage.removeItem('cliproom_remember_name');
+                  localStorage.removeItem('cliproom_saved_name');
+                }
+              }}
+            />{' '}
+            Remember this name
+          </label>
           <div className="tabs">
             <button
               className={tab === 'host' ? 'on' : ''}
@@ -862,6 +1106,18 @@ export default function App() {
                   onChange={(e) => setAlwaysOnPref(e.target.checked)}
                 />{' '}
                 Keep Wi-Fi always on (disable auto-sleep)
+              </label>
+              <label className="fmeta">
+                <input
+                  type="checkbox"
+                  checked={staticWifi}
+                  onChange={(e) => {
+                    const v = e.target.checked;
+                    setStaticWifi(v);
+                    localStorage.setItem('cliproom_static_wifi', v ? '1' : '0');
+                  }}
+                />{' '}
+                Keep same Wi-Fi name &amp; password on this PC (easy phone reconnect)
               </label>
               <button className="btn" disabled={!!busy} onClick={hostRoom}>
                 Host offline room
@@ -939,10 +1195,58 @@ export default function App() {
             using Sanskrit
           </button>
         </footer>
+        {showSettings && (
+          <div className="egg-page" onClick={() => setShowSettings(false)}>
+            <div className="egg-card settings-card" onClick={(e) => e.stopPropagation()}>
+              <div className="egg-tag mono">CLIPROOM SETTINGS · v{APP_VERSION}</div>
+              <h3 style={{ margin: '0 0 4px' }}>File Storage Location</h3>
+              <div className="fmeta" style={{ textAlign: 'left' }}>
+                Received files saved via &ldquo;Save file&rdquo; go into this folder:
+              </div>
+              <input
+                className="t mono"
+                placeholder={defaultSaveDir || 'Downloads\ClipRoom'}
+                value={saveDir}
+                onChange={(e) => {
+                  const v = e.target.value;
+                  setSaveDir(v);
+                  if (v.trim()) localStorage.setItem('cliproom_save_dir', v);
+                  else localStorage.removeItem('cliproom_save_dir');
+                }}
+              />
+              <div className="fmeta" style={{ textAlign: 'left' }}>
+                Default: <span className="mono">{defaultSaveDir || 'Downloads\ClipRoom'}</span>
+              </div>
+              <div className="egg-actions">
+                <button
+                  type="button"
+                  className="btn ghost"
+                  onClick={() => {
+                    setSaveDir('');
+                    localStorage.removeItem('cliproom_save_dir');
+                    flash('Reset to default Downloads folder');
+                  }}
+                >
+                  Reset Default
+                </button>
+                <button
+                  type="button"
+                  className="btn ghost"
+                  onClick={() => invoke('open_save_dir', { targetDir: saveDir.trim() || null }).catch(() => { })}
+                >
+                  Open Folder
+                </button>
+                <button type="button" className="btn" onClick={() => setShowSettings(false)}>
+                  Done
+                </button>
+              </div>
+            </div>
+          </div>
+        )}
         {egg && (
           <div className="egg-page" onClick={() => setEgg(null)}>
             <div className="egg-card" onClick={(e) => e.stopPropagation()}>
-              <div className="egg-tag mono">SANSKRIT COMPILER v0.0.0</div>
+              <div className="egg-tag mono">SANSKRIT COMPILER v{APP_VERSION}</div>
               <h2 className="egg-text">{egg}</h2>
               <div className="egg-actions">
                 <button
@@ -986,6 +1290,14 @@ export default function App() {
               {radio.wifiBurstActive && radio.passphrase && (
                 <div className="fmeta mono">Key: {radio.passphrase}</div>
               )}
+              <div
+                className="fmeta mono"
+                style={{ cursor: 'pointer', marginTop: 4 }}
+                title="Click to copy phone browser URL"
+                onClick={() => copySecretAware(`http://${radio.ip}:8765`, false)}
+              >
+                Phone: http://{radio.ip}:8765
+              </div>
               <div className="eco-actions">
                 <button
                   className={'mini-btn' + (radio.alwaysOn ? ' em' : '')}
@@ -1001,6 +1313,9 @@ export default function App() {
                   <button
                     className="mini-btn"
                     onClick={async () => {
+                      if (radio.connectedGuests > 0 && !window.confirm(`Disconnect ${radio.connectedGuests} connected guest(s) and sleep Wi-Fi?`)) {
+                        return;
+                      }
                       const tel = await invoke<RadioTelemetry>('sleep_wifi_now');
                       setRadio(tel);
                       radioR.current = tel;
@@ -1048,6 +1363,16 @@ export default function App() {
         </div>
 
         <div className="peers">
+          {mePeer && (
+            <div className="peer self-peer" title="Your live connection to the room hub">
+              <div className="av">{mePeer.name[0] || 'Y'}</div>
+              <div className="pi">
+                <b>{mePeer.name} (You)</b>
+                <small className="mono">{mePeer.pingMs} ms</small>
+              </div>
+              <span className={'badge ' + mePeer.signal}>{mePeer.signal}</span>
+            </div>
+          )}
           <button className={'peer' + (target === 'ALL' ? ' on' : '')} onClick={() => pick('ALL')}>
             <div className="av">★</div>
             <div className="pi">
@@ -1147,14 +1472,39 @@ export default function App() {
                           ? m.file.pct + '%'
                           : m.file.ok === false
                             ? 'SHA-256 mismatch, discard'
-                            : 'Verified ' + (m.file.sha ?? '')}
-                      {m.file.url && m.file.ok && (
+                            : m.me
+                              ? (m.file.delivered ? 'Delivered & verified ✓ ' : 'Sent ') + (m.file.sha ?? '')
+                              : 'Verified ' + (m.file.sha ?? '')}
+                      {m.file.ok && fileBlobs.current.has(m.key) && (
                         <>
                           {' '}
                           ·{' '}
-                          <a href={m.file.url} download={m.file.name} onClick={(e) => e.stopPropagation()}>
+                          <button
+                            type="button"
+                            className="inline-act"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              saveReceivedFile(m.key, m.file!.name);
+                            }}
+                          >
                             Save file
-                          </a>
+                          </button>
+                          {m.file.isImage && (
+                            <>
+                              {' '}
+                              ·{' '}
+                              <button
+                                type="button"
+                                className="inline-act"
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  copyImageToClipboard(m.key);
+                                }}
+                              >
+                                Copy image
+                              </button>
+                            </>
+                          )}
                         </>
                       )}
                     </div>
@@ -1179,7 +1529,7 @@ export default function App() {
             )}
           </div>
           <div className="row">
-            <button className="ic" title="Attach file (max 500 MB)" onClick={() => fileIn.current?.click()}>
+            <button className="ic" title="Attach file (any size, limited by free disk space)" onClick={() => fileIn.current?.click()}>
               ＋
             </button>
             <input

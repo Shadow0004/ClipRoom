@@ -1,0 +1,184 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="theme-color" content="#000000"><title>ClipRoom</title>
+<style>
+:root{--bg:#000;--panel:#09090b;--line:#27272a;--tx:#fafafa;--mut:#a1a1aa;--em:#10b981;--am:#f59e0b;--rd:#ef4444;color-scheme:dark}
+*{box-sizing:border-box}html,body{height:100%;margin:0;background:var(--bg);color:var(--tx);font:16px/1.4 system-ui,'Segoe UI',Roboto,sans-serif}
+button,input{font:inherit;color:inherit}button{cursor:pointer}
+.hide{display:none!important}.mut{color:var(--mut);font-size:13px}.mono{font-family:ui-monospace,Consolas,monospace}
+#lobby{min-height:100%;display:flex;flex-direction:column;justify-content:center;align-items:center;padding:24px;gap:10px}
+#lobby h1{margin:0;font-size:44px;letter-spacing:-.03em}
+.card{width:100%;max-width:380px;background:var(--panel);border:1px solid var(--line);border-radius:18px;padding:20px;display:flex;flex-direction:column;gap:10px}
+.t{width:100%;background:#000;border:1px solid var(--line);border-radius:12px;padding:13px}
+.btn{background:var(--em);color:#00130c;border:0;border-radius:12px;padding:13px 18px;font-weight:700}
+.btn:disabled{opacity:.45}.err{color:var(--rd);min-height:20px;font-size:14px}
+#room{height:100%;display:flex;flex-direction:column}
+.head{padding:10px 14px;padding-top:calc(10px + env(safe-area-inset-top,0px));border-bottom:1px solid var(--line);display:flex;align-items:center;gap:10px}
+.head b{flex:1}.dot{width:10px;height:10px;border-radius:50%;background:var(--em)}.dot.off{background:var(--rd)}
+.peers{display:flex;gap:8px;overflow-x:auto;padding:10px 12px;border-bottom:1px solid var(--line);scrollbar-width:none}
+.chip{flex:none;border:1px solid var(--line);background:var(--panel);border-radius:99px;padding:7px 13px;display:flex;gap:7px;align-items:center;white-space:nowrap}
+.chip.on{border-color:var(--em);background:#06140f}
+.bd{font-size:11px;border:1px solid currentColor;border-radius:99px;padding:0 7px}.High{color:var(--em)}.Mid{color:var(--am)}.Low{color:var(--rd)}
+#stream{flex:1;overflow-y:auto;padding:14px;display:flex;flex-direction:column;gap:10px}
+.b{max-width:88%;background:var(--panel);border:1px solid var(--line);border-radius:16px 16px 16px 4px;padding:9px 13px;word-break:break-word}
+.b.me{align-self:flex-end;background:#064e3b;border-color:#0d6b4f;border-radius:16px 16px 4px 16px}
+.b.sys{align-self:center;background:none;border:0;color:var(--mut);font-size:13px}
+.who{font-size:12px;color:var(--mut);margin-bottom:2px}.me .who{color:#6ee7b7}
+.bar{height:6px;background:#000;border-radius:9px;overflow:hidden;margin:8px 0 4px}.bar i{display:block;height:100%;width:0;background:var(--em)}
+.b a{color:var(--em);font-weight:600}
+.comp{border-top:1px solid var(--line);background:var(--panel);padding:10px 12px;padding-bottom:calc(10px + env(safe-area-inset-bottom,0px))}
+.tgt{font-size:13px;color:var(--mut);margin-bottom:7px}.tgt b{color:var(--em)}
+.row{display:flex;gap:8px}.row .t{flex:1;min-width:0}.ic{width:48px;border-radius:12px;border:1px solid var(--line);background:#000;font-size:20px}
+#banner{background:var(--rd);color:#fff;padding:10px;text-align:center;font-weight:600}
+#toast{position:fixed;left:50%;bottom:110px;transform:translateX(-50%);background:var(--em);color:#00130c;padding:8px 16px;border-radius:99px;font-weight:700;opacity:0;pointer-events:none;transition:opacity .2s}
+#toast.on{opacity:1}
+</style></head><body>
+<div id="lobby"><h1>ClipRoom</h1><div class="mut">Join from your phone browser. Nothing to install.</div>
+ <div class="card">
+  <input class="t" id="nm" placeholder="Your name" maxlength="16" autocomplete="nickname">
+  <input class="t mono" id="pin" placeholder="6-digit PIN" inputmode="numeric" maxlength="6" autocomplete="off">
+  <button class="btn" id="go">Join room</button><div class="err" id="err"></div>
+  <div class="mut">Keep this screen open while transferring. In a browser, tap a message to copy it; auto-sync is only available in the desktop app.</div>
+ </div></div>
+<div id="room" class="hide">
+ <div id="banner" class="hide">Disconnected. Tap to rejoin</div>
+ <div class="head"><span class="dot" id="dot"></span><b>Room <span class="mono" id="rc"></span></b><span id="mysig" class="bd High" style="display:none"></span><button class="ic" style="width:auto;padding:0 12px;font-size:14px;height:36px" id="leave">Leave</button></div>
+ <div class="peers" id="peers"></div>
+ <div id="stream"></div>
+ <div class="comp"><div class="tgt" id="tgt"></div>
+  <div class="row"><button class="ic" id="att" aria-label="Attach files">+</button>
+   <input class="t" id="msg" placeholder="Type or paste a snippet" autocomplete="off">
+   <button class="btn" id="send">Send</button></div>
+  <input type="file" id="fp" multiple hidden></div>
+</div><div id="toast"></div>
+<script>"use strict";var SHA=(()=>{var w=Object.defineProperty;var p=Object.getOwnPropertyDescriptor;var A=Object.getOwnPropertyNames;var v=Object.prototype.hasOwnProperty;var S=(f,x)=>{for(var a in x)w(f,a,{get:x[a],enumerable:!0})},k=(f,x,a,e)=>{if(x&&typeof x=="object"||typeof x=="function")for(let t of A(x))!v.call(f,t)&&t!==a&&w(f,t,{get:()=>x[t],enumerable:!(e=p(x,t))||e.enumerable});return f};var m=f=>k(w({},"__esModule",{value:!0}),f);var j={};S(j,{Sha256:()=>y});var M=new Uint32Array([1116352408,1899447441,3049323471,3921009573,961987163,1508970993,2453635748,2870763221,3624381080,310598401,607225278,1426881987,1925078388,2162078206,2614888103,3248222580,3835390401,4022224774,264347078,604807628,770255983,1249150122,1555081692,1996064986,2554220882,2821834349,2952996808,3210313671,3336571891,3584528711,113926993,338241895,666307205,773529912,1294757372,1396182291,1695183700,1986661051,2177026350,2456956037,2730485921,2820302411,3259730800,3345764771,3516065817,3600352804,4094571909,275423344,430227734,506948616,659060556,883997877,958139571,1322822218,1537002063,1747873779,1955562222,2024104815,2227730452,2361852424,2428436474,2756734187,3204031479,3329325298]),y=class{constructor(){this.h=new Uint32Array([1779033703,3144134277,1013904242,2773480762,1359893119,2600822924,528734635,1541459225]);this.buf=new Uint8Array(64);this.bl=0;this.total=0;this.w=new Uint32Array(64)}block(x,a){let e=this.w,t=this.h;for(let c=0;c<16;c++,a+=4)e[c]=x[a]<<24|x[a+1]<<16|x[a+2]<<8|x[a+3];for(let c=16;c<64;c++){let n=e[c-15],s=e[c-2],U=(n>>>7|n<<25)^(n>>>18|n<<14)^n>>>3,g=(s>>>17|s<<15)^(s>>>19|s<<13)^s>>>10;e[c]=e[c-16]+U+e[c-7]+g|0}let b=t[0],r=t[1],h=t[2],d=t[3],i=t[4],l=t[5],o=t[6],u=t[7];for(let c=0;c<64;c++){let n=(i>>>6|i<<26)^(i>>>11|i<<21)^(i>>>25|i<<7),s=u+n+(i&l^~i&o)+M[c]+e[c]|0,g=((b>>>2|b<<30)^(b>>>13|b<<19)^(b>>>22|b<<10))+(b&r^b&h^r&h)|0;u=o,o=l,l=i,i=d+s|0,d=h,h=r,r=b,b=s+g|0}t[0]=t[0]+b|0,t[1]=t[1]+r|0,t[2]=t[2]+h|0,t[3]=t[3]+d|0,t[4]=t[4]+i|0,t[5]=t[5]+l|0,t[6]=t[6]+o|0,t[7]=t[7]+u|0}update(x){this.total+=x.length;let a=0;if(this.bl){let e=Math.min(64-this.bl,x.length);this.buf.set(x.subarray(0,e),this.bl),this.bl+=e,a=e,this.bl===64&&(this.block(this.buf,0),this.bl=0)}for(;a+64<=x.length;a+=64)this.block(x,a);return a<x.length&&(this.buf.set(x.subarray(a),0),this.bl=x.length-a),this}hex(){let x=this.total*8,a=new Uint8Array((this.bl<56?56-this.bl:120-this.bl)+8);a[0]=128;let e=new DataView(a.buffer);return e.setUint32(a.length-8,Math.floor(x/2**32)),e.setUint32(a.length-4,x>>>0),this.update(a),Array.from(this.h,t=>(t>>>0).toString(16).padStart(8,"0")).join("")}};return m(j);})();</script>
+<script>
+(()=>{
+"use strict";
+const {Sha256}=SHA,$=s=>document.querySelector(s),CH=65536,READ=1<<20,FLUSH=8<<20,BUF_CAP=256*1024;
+const hex=u=>Array.from(u,x=>x.toString(16).padStart(2,'0')).join(''),sleep=ms=>new Promise(r=>setTimeout(r,ms));
+const rid=n=>hex(crypto.getRandomValues(new Uint8Array(n)));
+const fmt=n=>n>1e9?(n/1e9).toFixed(2)+' GB':n>1e6?(n/1e6).toFixed(1)+' MB':n>1e3?(n/1e3).toFixed(0)+' KB':n+' B';
+const clock=()=>new Date().toLocaleTimeString([],{hour:'2-digit',minute:'2-digit'});
+let ws=null,me='',name='',pin='',target='ALL',peers=[],inc=new Map(),els=new Map(),queue=Promise.resolve(),joined=false,shownErr=false,wakeLock=null;
+async function lockScreen(){try{if(navigator.wakeLock&&!wakeLock)wakeLock=await navigator.wakeLock.request('screen')}catch(e){}}
+function unlockScreen(){try{if(wakeLock){wakeLock.release();wakeLock=null}}catch(e){}}
+function toast(t){const e=$('#toast');e.textContent=t;e.classList.add('on');clearTimeout(toast.h);toast.h=setTimeout(()=>e.classList.remove('on'),1400)}
+function copy(t){
+  const fb=()=>{const a=document.createElement('textarea');a.value=t;a.style.cssText='position:fixed;opacity:0';document.body.appendChild(a);a.select();let ok=false;try{ok=document.execCommand('copy')}catch(e){}a.remove();toast(ok?'Copied':'Copy failed')};
+  if(navigator.clipboard&&window.isSecureContext)navigator.clipboard.writeText(t).then(()=>toast('Copied'),fb);else fb();
+}
+function readSlice(b){return b.arrayBuffer?b.arrayBuffer():new Promise((res,rej)=>{const r=new FileReader();r.onload=()=>res(r.result);r.onerror=()=>rej(r.error);r.readAsArrayBuffer(b)})}
+function nameOf(id){return id==='ALL'?'Everyone':(peers.find(p=>p.id===id)||{name:'peer'}).name}
+function add(o){
+  const d=document.createElement('div');d.className='b'+(o.sys?' sys':'')+(o.me?' me':'');
+  if(o.sys){d.textContent=o.text}else{
+    const w=document.createElement('div');w.className='who';w.textContent=(o.me?'You → '+nameOf(o.to):o.from+' → '+(o.to==='ALL'?'Everyone':'You'))+' · '+clock();d.appendChild(w);
+    if(o.file){const n=document.createElement('b');n.textContent=o.file.name;const bar=document.createElement('div');bar.className='bar';const i=document.createElement('i');bar.appendChild(i);
+      const meta=document.createElement('div');meta.className='mut';meta.textContent=fmt(o.file.size)+' · 0%';d.append(n,bar,meta);els.set(o.key,{i,meta,size:o.file.size,d})}
+    else{const t=document.createElement('div');t.textContent=o.text;d.appendChild(t);d.onclick=()=>copy(o.text)}
+  }
+  const s=$('#stream');s.appendChild(d);s.scrollTop=s.scrollHeight;
+}
+function prog(k,pct,txt){const e=els.get(k);if(!e)return;e.i.style.width=pct+'%';e.meta.textContent=fmt(e.size)+' · '+(txt||pct+'%')}
+function fileErr(k,t){const e=els.get(k);if(e){e.meta.textContent=fmt(e.size)+' · '+t;e.meta.style.color='var(--rd)'}}
+function drawPeers(){
+  const p=$('#peers');p.textContent='';
+  const mk=(id,label,sig)=>{const b=document.createElement('button');b.className='chip'+(target===id?' on':'');b.textContent=label;
+    if(sig){const s=document.createElement('span');s.className='bd '+sig;s.textContent=sig;b.appendChild(s)}b.onclick=()=>{target=id;drawPeers()};p.appendChild(b)};
+  mk('ALL','★ Everyone');peers.forEach(x=>mk(x.id,x.name,x.signal));
+  $('#tgt').innerHTML=target==='ALL'?'Sending to <b>Everyone</b>':'Direct: only <b></b> receives this';
+  if(target!=='ALL')$('#tgt b').textContent=nameOf(target);
+}
+function showErr(t){shownErr=true;$('#err').textContent=t;$('#go').disabled=false}
+function connect(){
+  shownErr=false;let ok=false;
+  ws=new WebSocket('ws://'+location.host);ws.binaryType='arraybuffer';
+  ws.onopen=()=>ws.send(JSON.stringify({type:'AUTH_JOIN',roomCode:pin,displayName:name,client:'web'}));
+  ws.onmessage=e=>{
+    if(typeof e.data!=='string'){onBin(e.data);return}
+    let m;try{m=JSON.parse(e.data)}catch(x){return}
+    if(!ok){
+      if(m.type==='AUTH_OK'){ok=true;joined=true;me=m.peerId;$('#lobby').classList.add('hide');$('#room').classList.remove('hide');$('#banner').classList.add('hide');$('#dot').className='dot';$('#rc').textContent=pin;drawPeers();add({sys:1,text:'Joined room '+pin+'.'});return}
+      if(m.type==='AUTH_FAIL'){showErr(m.reason||'Rejected');return}
+    }
+    onMsg(m);
+  };
+  ws.onclose=()=>{if(ok||joined){$('#dot').className='dot off';$('#banner').classList.remove('hide')}else if(!shownErr)showErr('Could not reach the host. Are you on the ClipRoom Wi-Fi?')};
+}
+function onMsg(m){
+  if(m.type==='PEER_LIST'){const self=m.peers.find(p=>p.id===me);if(self){const ms=$('#mysig');ms.style.display='';ms.className='bd '+self.signal;ms.textContent='You: '+self.pingMs+'ms '+self.signal}peers=m.peers.filter(p=>p.id!==me);if(target!=='ALL'&&!peers.some(p=>p.id===target))target='ALL';drawPeers()}
+  else if(m.type==='PING'){if(ws&&ws.readyState===1)ws.send(JSON.stringify({type:'PONG',sentAtEpochMs:m.sentAtEpochMs}))}
+  else if(m.type==='CLIPBOARD_MSG'){add({from:m.senderName,to:m.targetId==='ALL'?'ALL':'ME',text:m.text!=null?m.text:'[Encrypted message: ask the PC owner to retry]'})}
+  else if(m.type==='FILE_OFFER'){
+    inc.set(m.fileId,{name:m.fileName,size:m.fileSize,got:0,from:m.senderId,expect:m.sha256||'',h:new Sha256(),pend:[],pb:0,blob:new Blob([]),pct:0,full:false,local:''});
+    add({key:m.fileId,from:m.senderName,to:m.targetId==='ALL'?'ALL':'ME',file:{name:m.fileName,size:m.fileSize}});
+  }
+  else if(m.type==='FILE_DONE'){const f=inc.get(m.fileId);if(f&&m.senderId===f.from){f.expect=m.sha256;verify(m.fileId,f)}}
+  else if(m.type==='FILE_ACK'){const e=els.get(m.fileId);if(e){if(m.ok){e.i.style.width='100%';e.meta.textContent=fmt(e.size)+' · delivered & verified ✓'}else{fileErr(m.fileId,'Recipient SHA-256 mismatch')}}}
+  else if(m.type==='FILE_ABORT'||m.type==='FILE_REJECT'){inc.delete(m.fileId);fileErr(m.fileId,m.reason||'Transfer failed')}
+}
+function onBin(buf){
+  const u=new Uint8Array(buf);if(u.length<16)return;
+  const id=hex(u.subarray(0,16)),f=inc.get(id);if(!f)return;
+  const d=u.subarray(16);f.h.update(d);f.pend.push(d);f.pb+=d.length;f.got+=d.length;
+  if(f.pb>=FLUSH){f.blob=new Blob([f.blob].concat(f.pend));f.pend=[];f.pb=0} // hands data to browser blob storage, frees JS memory
+  const pct=f.size?Math.min(99,Math.floor(f.got/f.size*100)):99;if(pct!==f.pct){f.pct=pct;prog(id,pct)}
+  if(f.got>=f.size){f.blob=new Blob([f.blob].concat(f.pend),{type:'application/octet-stream'});f.pend=[];f.local=f.h.hex();f.full=true;verify(id,f)}
+}
+function verify(id,f){
+  if(!f.full)return;
+  if(!f.expect){prog(id,99,'verifying…');return}
+  inc.delete(id);const e=els.get(id);
+  const ok=f.local===f.expect;
+  if(ws&&ws.readyState===1)ws.send(JSON.stringify({type:'FILE_ACK',fileId:id,targetId:f.from,ok}));
+  if(!ok){fileErr(id,'SHA-256 mismatch: discard this file');return}
+  e.i.style.width='100%';e.meta.textContent=fmt(f.size)+' · verified ✓ ';
+  const a=document.createElement('a');a.textContent='Save file';a.href=URL.createObjectURL(f.blob);a.download=f.name;e.meta.appendChild(a);
+}
+function sendText(){
+  const i=$('#msg'),t=i.value.trim();if(!t||!ws||ws.readyState!==1)return;
+  ws.send(JSON.stringify({type:'CLIPBOARD_MSG',msgId:rid(16),senderId:me,senderName:name,targetId:target,text:t,isSecret:false,timestamp:Date.now()}));
+  add({me:1,to:target,text:t});i.value='';
+}
+async function sendFile(file){
+  if(!ws||ws.readyState!==1){toast('Not connected');return}
+  const idb=crypto.getRandomValues(new Uint8Array(16)),fid=hex(idb),tg=target;
+  ws.send(JSON.stringify({type:'FILE_OFFER',fileId:fid,targetId:tg,fileName:file.name,fileSize:file.size,sha256:''}));
+  add({key:fid,me:1,to:tg,file:{name:file.name,size:file.size}});
+  const h=new Sha256();let sent=0,last=-1;
+  const frame=part=>{const fr=new Uint8Array(16+part.length);fr.set(idb);fr.set(part,16);ws.send(fr)};
+  if(file.size===0)frame(new Uint8Array(0));
+  await lockScreen();
+  try{
+  for(let o=0;o<file.size;o+=READ){
+    const big=new Uint8Array(await readSlice(file.slice(o,o+READ)));h.update(big);
+    for(let p=0;p<big.length;p+=CH){
+      if(!ws||ws.readyState!==1){fileErr(fid,'Disconnected mid-transfer');return}
+      while(ws.bufferedAmount>BUF_CAP)await sleep(10);
+      const part=big.subarray(p,p+CH);frame(part);sent+=part.length;
+      if(((p/CH)&3)===3)await sleep(0); // yield so PONG replies never stall behind video chunks
+      const pct=Math.floor(sent/Math.max(1,file.size)*100);if(pct!==last){last=pct;prog(fid,pct)}
+    }
+  }
+  }finally{unlockScreen()}
+  if(!ws||ws.readyState!==1){fileErr(fid,'Disconnected before finishing');return}
+  ws.send(JSON.stringify({type:'FILE_DONE',fileId:fid,targetId:tg,sha256:h.hex()}));
+  const e=els.get(fid);e.i.style.width='100%';e.meta.textContent=fmt(file.size)+' · sent ✓';
+}
+$('#go').onclick=()=>{
+  name=$('#nm').value.trim()||'Phone';pin=$('#pin').value.replace(/\D/g,'');
+  if(pin.length!==6){showErr('Enter the 6-digit PIN');return}
+  try{localStorage.setItem('cr_name',name)}catch(e){}
+  $('#err').textContent='';$('#go').disabled=true;connect();
+};
+$('#pin').onkeydown=e=>{if(e.key==='Enter')$('#go').click()};
+$('#banner').onclick=()=>{$('#banner').classList.add('hide');connect()};
+$('#leave').onclick=()=>{try{ws.onclose=null;ws.close()}catch(e){}location.reload()};
+$('#send').onclick=sendText;$('#msg').onkeydown=e=>{if(e.key==='Enter')sendText()};
+$('#att').onclick=()=>$('#fp').click();
+$('#fp').onchange=e=>{for(const f of e.target.files)queue=queue.then(()=>sendFile(f)).catch(()=>{});e.target.value=''};
+try{$('#nm').value=localStorage.getItem('cr_name')||''}catch(e){}
+})();
+</script></body></html>

@@ -1,5 +1,6 @@
-//! WebSocket hub: PIN auth, routing, PING/PONG telemetry, binary file relay,
-//! and transfer activity timestamps for battery-saving Wi-Fi burst auto-sleep.
+//! WebSocket hub: PIN auth with 60s lockout expiry, routing, PING/PONG telemetry,
+//! binary file relay with size limits + route cleanup + abort notifications,
+//! and guest-aware transfer activity tracking for battery-saving Wi-Fi burst auto-sleep.
 
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{json, Value};
@@ -7,7 +8,7 @@ use std::{
     collections::HashMap,
     net::IpAddr,
     sync::{
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicU64, AtomicUsize, Ordering},
         Arc, Mutex,
     },
     time::{Duration, SystemTime, UNIX_EPOCH},
@@ -17,6 +18,9 @@ use tokio::{
     sync::{mpsc, watch},
 };
 use tokio_tungstenite::{accept_async, tungstenite::Message};
+
+pub const MAX_FILE_BYTES: u64 = 100 * 1024 * 1024; // 100 MB safety ceiling
+const LOCKOUT_MS: u64 = 60_000;
 
 struct Peer {
     name: String,
@@ -28,12 +32,20 @@ struct Peer {
     waiting: bool,
 }
 
+struct FileRoute {
+    sender_id: String,
+    target_id: String,
+    expected_bytes: u64,
+    relayed_bytes: u64,
+}
+
 struct Hub {
     pin: String,
     peers: HashMap<String, Peer>,
-    routes: HashMap<String, (String, String)>,
-    fails: HashMap<IpAddr, u32>,
+    routes: HashMap<String, FileRoute>,
+    fails: HashMap<IpAddr, (u32, u64)>, // (failed attempts, last failure timestamp ms)
     last_transfer_ms: Arc<AtomicU64>,
+    peer_count: Arc<AtomicUsize>,
 }
 
 type Shared = Arc<Mutex<Hub>>;
@@ -75,6 +87,7 @@ impl Hub {
     }
 
     fn roster(&self) {
+        self.peer_count.store(self.peers.len(), Ordering::Relaxed);
         let list: Vec<Value> = self
             .peers
             .iter()
@@ -89,12 +102,35 @@ impl Hub {
             .collect();
         self.broadcast(txt(json!({"type": "PEER_LIST", "peers": list})), None);
     }
+
+    fn abort_sender_files(&mut self, sender_id: &str) {
+        let orphaned: Vec<(String, String)> = self
+            .routes
+            .iter()
+            .filter(|(_, r)| r.sender_id == sender_id)
+            .map(|(fid, r)| (fid.clone(), r.target_id.clone()))
+            .collect();
+        for (fid, target) in orphaned {
+            self.routes.remove(&fid);
+            let msg = txt(json!({
+                "type": "FILE_ABORT",
+                "fileId": fid,
+                "reason": "Sender disconnected mid-transfer"
+            }));
+            if target == "ALL" {
+                self.broadcast(msg, Some(sender_id));
+            } else {
+                self.send(&target, msg);
+            }
+        }
+    }
 }
 
 pub async fn run(
     listener: TcpListener,
     pin: String,
     last_transfer_ms: Arc<AtomicU64>,
+    peer_count: Arc<AtomicUsize>,
     mut stop: watch::Receiver<bool>,
 ) {
     let hub: Shared = Arc::new(Mutex::new(Hub {
@@ -103,6 +139,7 @@ pub async fn run(
         routes: HashMap::new(),
         fails: HashMap::new(),
         last_transfer_ms,
+        peer_count,
     }));
     let mut tick = tokio::time::interval(Duration::from_millis(2000));
     loop {
@@ -119,7 +156,7 @@ pub async fn run(
 }
 
 fn ping(hub: &Shared) {
-    let mut h = hub.lock().unwrap();
+    let mut h = hub.lock().unwrap_or_else(|e| e.into_inner());
     let n = now_ms();
     for p in h.peers.values_mut() {
         if p.waiting {
@@ -127,6 +164,10 @@ fn ping(hub: &Shared) {
         }
         p.waiting = true;
         let _ = p.tx.send(txt(json!({"type": "PING", "sentAtEpochMs": n})));
+    }
+    // Keep Soft-AP alive whenever at least one remote guest is connected (peers.len() > 1)
+    if h.peers.len() > 1 {
+        h.last_transfer_ms.store(n, Ordering::Relaxed);
     }
     h.roster();
 }
@@ -138,23 +179,36 @@ async fn conn(hub: Shared, s: TcpStream, ip: IpAddr, mut stop: watch::Receiver<b
     let Ok(Some(Ok(Message::Text(t)))) = first else { return };
     let v: Value = serde_json::from_str(&t).unwrap_or_default();
     let (tx, mut rx) = mpsc::unbounded_channel();
-    let id = format!("{:08x}", rand::random::<u32>());
-    let reject = {
-        let mut h = hub.lock().unwrap();
-        let blocked = h.fails.get(&ip).copied().unwrap_or(0) >= 3;
+
+    let auth_result = {
+        let mut h = hub.lock().unwrap_or_else(|e| e.into_inner());
+        let now = now_ms();
+        let blocked = matches!(
+            h.fails.get(&ip),
+            Some(&(n, ts)) if n >= 3 && now.saturating_sub(ts) < LOCKOUT_MS
+        );
         if blocked {
-            Some("Too many attempts. Try again later.")
+            Err("Too many attempts. Try again in 60 seconds.")
         } else if v["type"] != "AUTH_JOIN" || v["roomCode"] != h.pin.as_str() {
-            *h.fails.entry(ip).or_insert(0) += 1;
-            Some("Wrong PIN")
+            let entry = h.fails.entry(ip).or_insert((0, 0));
+            if entry.0 >= 3 && now.saturating_sub(entry.1) >= LOCKOUT_MS {
+                entry.0 = 0; // Previous lockout expired
+            }
+            entry.0 += 1;
+            entry.1 = now;
+            Err("Wrong PIN")
         } else {
             h.fails.remove(&ip);
-            let name: String = v["displayName"]
-                .as_str()
-                .unwrap_or("Guest")
-                .chars()
-                .take(16)
-                .collect();
+            let mut id = format!("{:08x}", rand::random::<u32>());
+            while h.peers.contains_key(&id) {
+                id = format!("{:08x}", rand::random::<u32>());
+            }
+            let raw_name = v["displayName"].as_str().unwrap_or("Guest").trim();
+            let name: String = if raw_name.is_empty() {
+                "Guest".to_string()
+            } else {
+                raw_name.chars().take(16).collect()
+            };
             h.peers.insert(
                 id.clone(),
                 Peer {
@@ -167,17 +221,23 @@ async fn conn(hub: Shared, s: TcpStream, ip: IpAddr, mut stop: watch::Receiver<b
                     waiting: false,
                 },
             );
-            None
+            h.last_transfer_ms.store(now, Ordering::Relaxed);
+            Ok(id)
         }
     };
-    if let Some(reason) = reject {
-        let _ = w
-            .send(txt(json!({"type": "AUTH_FAIL", "reason": reason})))
-            .await;
-        return;
-    }
+
+    let id = match auth_result {
+        Ok(id) => id,
+        Err(reason) => {
+            let _ = w
+                .send(txt(json!({"type": "AUTH_FAIL", "reason": reason})))
+                .await;
+            return;
+        }
+    };
+
     let _ = w.send(txt(json!({"type": "AUTH_OK", "peerId": id}))).await;
-    hub.lock().unwrap().roster();
+    hub.lock().unwrap_or_else(|e| e.into_inner()).roster();
 
     loop {
         tokio::select! {
@@ -194,14 +254,16 @@ async fn conn(hub: Shared, s: TcpStream, ip: IpAddr, mut stop: watch::Receiver<b
             _ = stop.changed() => break,
         }
     }
-    let mut h = hub.lock().unwrap();
+
+    let mut h = hub.lock().unwrap_or_else(|e| e.into_inner());
+    h.abort_sender_files(&id);
     h.peers.remove(&id);
     h.roster();
 }
 
 fn on_text(hub: &Shared, id: &str, t: &str) {
     let Ok(mut v) = serde_json::from_str::<Value>(t) else { return };
-    let mut h = hub.lock().unwrap();
+    let mut h = hub.lock().unwrap_or_else(|e| e.into_inner());
     let name = match h.peers.get(id) {
         Some(p) => p.name.clone(),
         None => return,
@@ -223,15 +285,33 @@ fn on_text(hub: &Shared, id: &str, t: &str) {
             }
         }
         "CLIPBOARD_MSG" | "FILE_OFFER" => {
-            // Record data transfer activity so the Wi-Fi burst cooldown resets
             h.last_transfer_ms.store(now_ms(), Ordering::Relaxed);
             v["senderId"] = json!(id);
             v["senderName"] = json!(name);
             let target = v["targetId"].as_str().unwrap_or("ALL").to_string();
             if ty == "FILE_OFFER" {
+                let file_size = v["fileSize"].as_u64().unwrap_or(0);
+                if file_size > MAX_FILE_BYTES {
+                    h.send(
+                        id,
+                        txt(json!({
+                            "type": "FILE_REJECT",
+                            "fileId": v["fileId"],
+                            "reason": format!("File exceeds {} MB limit", MAX_FILE_BYTES / (1024 * 1024))
+                        })),
+                    );
+                    return;
+                }
                 if let Some(f) = v["fileId"].as_str() {
-                    h.routes
-                        .insert(f.to_string(), (id.to_string(), target.clone()));
+                    h.routes.insert(
+                        f.to_string(),
+                        FileRoute {
+                            sender_id: id.to_string(),
+                            target_id: target.clone(),
+                            expected_bytes: file_size,
+                            relayed_bytes: 0,
+                        },
+                    );
                 }
             }
             let m = txt(v);
@@ -250,17 +330,31 @@ fn on_bin(hub: &Shared, id: &str, b: Vec<u8>) {
         return;
     }
     let fid: String = b[..16].iter().map(|x| format!("{x:02x}")).collect();
-    let h = hub.lock().unwrap();
+    let payload_len = (b.len() - 16) as u64;
+    let mut h = hub.lock().unwrap_or_else(|e| e.into_inner());
     h.last_transfer_ms.store(now_ms(), Ordering::Relaxed);
-    if let Some((from, to)) = h.routes.get(&fid) {
-        if from != id {
-            return;
+
+    let (target, completed) = match h.routes.get_mut(&fid) {
+        Some(route) if route.sender_id == id => {
+            route.relayed_bytes = route.relayed_bytes.saturating_add(payload_len);
+            if route.relayed_bytes > MAX_FILE_BYTES {
+                // Guard against misreported fileSize
+                (route.target_id.clone(), true)
+            } else {
+                (route.target_id.clone(), route.relayed_bytes >= route.expected_bytes)
+            }
         }
-        let m = Message::Binary(b);
-        if to == "ALL" {
-            h.broadcast(m, Some(id));
-        } else {
-            h.send(to, m);
-        }
+        _ => return,
+    };
+
+    let m = Message::Binary(b);
+    if target == "ALL" {
+        h.broadcast(m, Some(id));
+    } else {
+        h.send(&target, m);
+    }
+
+    if completed {
+        h.routes.remove(&fid);
     }
 }

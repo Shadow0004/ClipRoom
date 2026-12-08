@@ -1,18 +1,17 @@
 //! Battery-efficient Bluetooth LE (BLE) control plane & burst wake-up beacon.
-//! Keeps idle power draw near zero by advertising room presence over BLE while
-//! Wi-Fi Direct Soft-AP sleeps, then broadcasting rotating Wi-Fi burst credentials
-//! on demand when text/code or files are transferred.
+//! Advertises ONLY the public 4-hex room_id, burst state, epoch, and rotating
+//! burst nonce over BLE — NEVER the secret 6-digit PIN.
 
 use serde::Serialize;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-#[derive(Clone, Serialize)]
+#[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct BlePeerBeacon {
     pub bluetooth_addr: String,
-    pub room_pin: String,
+    pub room_id: String,
     pub burst_active: bool,
     pub burst_epoch: u8,
     pub burst_nonce: String,
@@ -38,19 +37,21 @@ fn rssi_to_signal(rssi: i16) -> &'static str {
     }
 }
 
-/// Encodes compact 14-byte ClipRoom manufacturer payload:
-/// [0..2] = b"CR", [2..8] = 6 ASCII PIN digits, [8] = flags (bit0: burst_active),
-/// [9] = burst_epoch, [10..14] = 4 ASCII hex nonce chars (or b"0000" in standby).
-pub fn encode_beacon_payload(pin: &str, burst_active: bool, epoch: u8, nonce: &str) -> Vec<u8> {
-    let mut buf = Vec::with_capacity(14);
+/// Encodes compact 12-byte ClipRoom v2 manufacturer payload (never includes PIN):
+/// [0..2] = b"CR", [2..6] = 4 ASCII hex room_id chars, [6] = flags (bit0: burst_active),
+/// [7] = burst_epoch, [8..12] = 4 ASCII hex nonce chars (or b"0000" in standby).
+pub fn encode_beacon_payload(room_id: &str, burst_active: bool, epoch: u8, nonce: &str) -> Vec<u8> {
+    let mut buf = Vec::with_capacity(12);
     buf.extend_from_slice(b"CR");
-    let pin_bytes = pin.as_bytes();
-    for i in 0..6 {
-        buf.push(*pin_bytes.get(i).unwrap_or(&b'0'));
+    let rid = room_id.to_ascii_uppercase();
+    let rid_bytes = rid.as_bytes();
+    for i in 0..4 {
+        buf.push(*rid_bytes.get(i).unwrap_or(&b'0'));
     }
     buf.push(if burst_active { 1 } else { 0 });
     buf.push(epoch);
-    let nonce_bytes = nonce.as_bytes();
+    let n = nonce.to_ascii_uppercase();
+    let nonce_bytes = n.as_bytes();
     for i in 0..4 {
         buf.push(*nonce_bytes.get(i).unwrap_or(&b'0'));
     }
@@ -58,19 +59,27 @@ pub fn encode_beacon_payload(pin: &str, burst_active: bool, epoch: u8, nonce: &s
 }
 
 pub fn decode_beacon_payload(data: &[u8], addr: String, rssi: i16) -> Option<BlePeerBeacon> {
-    if data.len() < 14 || &data[0..2] != b"CR" {
+    if data.len() < 12 || &data[0..2] != b"CR" {
         return None;
     }
-    let room_pin = String::from_utf8_lossy(&data[2..8]).to_string();
-    if !room_pin.chars().all(|c| c.is_ascii_digit()) {
+    let room_id = std::str::from_utf8(&data[2..6]).ok()?.to_ascii_uppercase();
+    if !room_id.chars().all(|c| c.is_ascii_hexdigit()) {
         return None;
     }
-    let burst_active = (data[8] & 1) == 1;
-    let burst_epoch = data[9];
-    let burst_nonce = String::from_utf8_lossy(&data[10..14]).to_string();
+    let burst_active = (data[6] & 1) == 1;
+    let burst_epoch = data[7];
+    let raw_nonce = std::str::from_utf8(&data[8..12]).ok()?.to_ascii_uppercase();
+    if !raw_nonce.chars().all(|c| c.is_ascii_hexdigit()) {
+        return None;
+    }
+    let burst_nonce = if burst_active && raw_nonce != "0000" {
+        raw_nonce
+    } else {
+        String::new()
+    };
     Some(BlePeerBeacon {
         bluetooth_addr: addr,
-        room_pin,
+        room_id,
         burst_active,
         burst_epoch,
         burst_nonce,
@@ -116,19 +125,30 @@ impl BleControlRadio {
         self.available
     }
 
+    pub fn is_scanning(&self) -> bool {
+        #[cfg(windows)]
+        {
+            self.watcher.is_some()
+        }
+        #[cfg(not(windows))]
+        {
+            false
+        }
+    }
+
     pub fn status(&self) -> String {
         self.status_note.clone()
     }
 
     pub fn nearby_rooms(&self) -> Vec<BlePeerBeacon> {
         let cutoff = now_ms().saturating_sub(12_000);
-        let mut map = self.nearby.lock().unwrap();
+        let mut map = self.nearby.lock().unwrap_or_else(|e| e.into_inner());
         map.retain(|_, v| v.last_seen_ms >= cutoff);
         map.values().cloned().collect()
     }
 
     #[cfg(windows)]
-    pub fn start_host_beacon(&mut self, pin: &str, burst_active: bool, epoch: u8, nonce: &str) {
+    pub fn start_host_beacon(&mut self, room_id: &str, burst_active: bool, epoch: u8, nonce: &str) {
         use windows::Devices::Bluetooth::Advertisement::{
             BluetoothLEAdvertisement, BluetoothLEAdvertisementPublisher,
             BluetoothLEManufacturerData,
@@ -137,7 +157,7 @@ impl BleControlRadio {
 
         self.stop_publisher();
         let build = || -> windows::core::Result<BluetoothLEAdvertisementPublisher> {
-            let payload = encode_beacon_payload(pin, burst_active, epoch, nonce);
+            let payload = encode_beacon_payload(room_id, burst_active, epoch, nonce);
             let writer = DataWriter::new()?;
             writer.WriteBytes(&payload)?;
             let ibuf = writer.DetachBuffer()?;
@@ -159,9 +179,9 @@ impl BleControlRadio {
                 self.publisher = Some(p);
                 self.available = true;
                 self.status_note = if burst_active {
-                    format!("BLE advertising Wi-Fi Burst #{} ({})", epoch, nonce)
+                    format!("BLE advertising Room {room_id} Burst #{epoch} ({nonce})")
                 } else {
-                    "BLE Eco Standby active (Wi-Fi sleeping)".into()
+                    format!("BLE Eco Standby active for Room {room_id} (Wi-Fi sleeping)")
                 };
             }
             Err(e) => {
@@ -172,17 +192,17 @@ impl BleControlRadio {
     }
 
     #[cfg(not(windows))]
-    pub fn start_host_beacon(&mut self, _pin: &str, burst_active: bool, epoch: u8, nonce: &str) {
+    pub fn start_host_beacon(&mut self, room_id: &str, burst_active: bool, epoch: u8, nonce: &str) {
         self.available = false;
         self.status_note = if burst_active {
-            format!("Burst #{} ({}) active (LAN/OS Wi-Fi mode)", epoch, nonce)
+            format!("Room {room_id} Burst #{epoch} ({nonce}) active (LAN/OS Wi-Fi mode)")
         } else {
             "Standby mode (BLE adapter bridge pending on this OS)".into()
         };
     }
 
     #[cfg(windows)]
-    pub fn start_scanner(&mut self) {
+    pub fn start_scanner(&mut self) -> bool {
         use windows::Devices::Bluetooth::Advertisement::{
             BluetoothLEAdvertisementReceivedEventArgs, BluetoothLEAdvertisementWatcher,
             BluetoothLEScanningMode,
@@ -191,12 +211,12 @@ impl BleControlRadio {
         use windows::Storage::Streams::DataReader;
 
         if self.watcher.is_some() {
-            return;
+            return false;
         }
         let nearby_ref = self.nearby.clone();
         let start_fn = || -> windows::core::Result<BluetoothLEAdvertisementWatcher> {
             let watcher = BluetoothLEAdvertisementWatcher::new()?;
-            watcher.SetScanningMode(BluetoothLEScanningMode::Passive)?; // passive scan = minimal battery draw
+            watcher.SetScanningMode(BluetoothLEScanningMode::Passive)?;
             let handler = TypedEventHandler::<
                 BluetoothLEAdvertisementWatcher,
                 BluetoothLEAdvertisementReceivedEventArgs,
@@ -212,12 +232,15 @@ impl BleControlRadio {
                         if item.CompanyId()? == 0xFFFF {
                             let buf = item.Data()?;
                             let len = buf.Length()? as usize;
-                            if len >= 14 {
+                            if len >= 12 {
                                 let reader = DataReader::FromBuffer(&buf)?;
                                 let mut bytes = vec![0u8; len];
                                 reader.ReadBytes(&mut bytes)?;
                                 if let Some(beacon) = decode_beacon_payload(&bytes, addr.clone(), rssi) {
-                                    nearby_ref.lock().unwrap().insert(beacon.room_pin.clone(), beacon);
+                                    nearby_ref
+                                        .lock()
+                                        .unwrap_or_else(|e| e.into_inner())
+                                        .insert(beacon.room_id.clone(), beacon);
                                 }
                             }
                         }
@@ -235,18 +258,21 @@ impl BleControlRadio {
                 self.watcher = Some(w);
                 self.available = true;
                 self.status_note = "Passive BLE room scanner active".into();
+                true
             }
             Err(e) => {
                 self.available = false;
                 self.status_note = format!("BLE scan unavailable: {}", e.message());
+                false
             }
         }
     }
 
     #[cfg(not(windows))]
-    pub fn start_scanner(&mut self) {
+    pub fn start_scanner(&mut self) -> bool {
         self.available = false;
         self.status_note = "Passive BLE scan supported on Windows/Android".into();
+        false
     }
 
     #[cfg(windows)]
@@ -264,7 +290,7 @@ impl BleControlRadio {
                 let _ = w.Stop();
             }
         }
-        self.nearby.lock().unwrap().clear();
+        self.nearby.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.status_note = "Stopped".into();
     }
 }

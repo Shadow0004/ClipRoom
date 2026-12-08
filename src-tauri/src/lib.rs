@@ -4,11 +4,11 @@ mod softap;
 
 use serde::Serialize;
 use std::sync::{
-    atomic::{AtomicU64, Ordering},
+    atomic::{AtomicU64, AtomicUsize, Ordering},
     Arc, Mutex,
 };
 use std::time::Duration;
-use tokio::{net::TcpListener, sync::watch};
+use tokio::{net::TcpListener, sync::watch, task::JoinHandle};
 
 struct AppState {
     room: Mutex<Option<ActiveRoom>>,
@@ -25,10 +25,14 @@ impl Default for AppState {
 }
 
 struct ActiveRoom {
+    room_id: String,
     pin: String,
     stop: watch::Sender<bool>,
+    hub_task: JoinHandle<()>,
+    wd_task: JoinHandle<()>,
     burst: Arc<Mutex<BurstState>>,
     last_transfer_ms: Arc<AtomicU64>,
+    peer_count: Arc<AtomicUsize>,
 }
 
 struct BurstState {
@@ -45,6 +49,7 @@ struct BurstState {
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 struct RadioTelemetry {
+    room_id: String,
     pin: String,
     ip: String,
     ble_available: bool,
@@ -56,23 +61,32 @@ struct RadioTelemetry {
     ap_error: Option<String>,
     seconds_remaining: u64,
     cooldown_secs: u64,
+    connected_guests: usize,
 }
 
 fn snapshot_telemetry(
+    room_id: &str,
     pin: &str,
     burst: &BurstState,
     last_ms: u64,
+    peer_count: usize,
     ble: &ble::BleControlRadio,
 ) -> RadioTelemetry {
+    let connected_guests = peer_count.saturating_sub(1);
     let elapsed_secs = hub::now_ms().saturating_sub(last_ms) / 1000;
     let remaining = if burst.active {
-        burst.cooldown_secs.saturating_sub(elapsed_secs)
+        if connected_guests > 0 {
+            burst.cooldown_secs
+        } else {
+            burst.cooldown_secs.saturating_sub(elapsed_secs)
+        }
     } else {
         0
     };
     RadioTelemetry {
+        room_id: room_id.to_string(),
         pin: pin.to_string(),
-        ip: "192.168.137.1".into(),
+        ip: softap::detect_host_ip(burst.active && burst.ap_error.is_none()),
         ble_available: ble.is_available(),
         ble_status: ble.status(),
         wifi_burst_active: burst.active,
@@ -82,10 +96,12 @@ fn snapshot_telemetry(
         ap_error: burst.ap_error.clone(),
         seconds_remaining: remaining,
         cooldown_secs: burst.cooldown_secs,
+        connected_guests,
     }
 }
 
 fn activate_burst_inner(
+    room_id: &str,
     pin: &str,
     burst: &mut BurstState,
     last_transfer_ms: &AtomicU64,
@@ -95,13 +111,13 @@ fn activate_burst_inner(
     if burst.active {
         return; // Reuse currently awake burst window and reset its cooldown timer
     }
-    // Every time the hotspot turns on, generate a brand-new rotating SSID & passphrase
+    // Every time the hotspot turns on, generate a fresh rotating SSID & passphrase
     burst.epoch = burst.epoch.wrapping_add(1).max(1);
     let nonce = softap::generate_burst_nonce();
-    let ssid = softap::dynamic_ssid(pin, &nonce);
-    let passphrase = softap::dynamic_passphrase(pin, &nonce);
+    let ssid = softap::dynamic_ssid(room_id, &nonce);
+    let passphrase = softap::dynamic_passphrase(room_id, pin, &nonce);
 
-    let (ap, ap_error) = match softap::start_burst_ap(pin, &nonce) {
+    let (ap, ap_error) = match softap::start_burst_ap(room_id, pin, &nonce) {
         Ok(a) => (a, None),
         Err(e) => (softap::SoftAp::none(), Some(e)),
     };
@@ -113,10 +129,11 @@ fn activate_burst_inner(
     burst.ap = ap;
     burst.ap_error = ap_error;
 
-    ble.start_host_beacon(pin, true, burst.epoch, &nonce);
+    // Broadcast ONLY public room_id + nonce over BLE (never PIN)
+    ble.start_host_beacon(room_id, true, burst.epoch, &nonce);
 }
 
-fn sleep_burst_inner(pin: &str, burst: &mut BurstState, ble: &mut ble::BleControlRadio) {
+fn sleep_burst_inner(room_id: &str, burst: &mut BurstState, ble: &mut ble::BleControlRadio) {
     if !burst.active {
         return;
     }
@@ -126,16 +143,22 @@ fn sleep_burst_inner(pin: &str, burst: &mut BurstState, ble: &mut ble::BleContro
     burst.nonce.clear();
     burst.ssid = "Sleeping (BLE Eco Standby)".into();
     burst.passphrase.clear();
-    ble.start_host_beacon(pin, false, burst.epoch, "0000");
+    ble.start_host_beacon(room_id, false, burst.epoch, "0000");
 }
 
-fn close_active(state: &AppState) {
-    if let Some(active) = state.room.lock().unwrap().take() {
+async fn close_active_async(state: &AppState) {
+    let active = state.room.lock().unwrap_or_else(|e| e.into_inner()).take();
+    if let Some(active) = active {
         let _ = active.stop.send(true);
-        let mut b = active.burst.lock().unwrap();
-        b.ap.stop();
+        {
+            let b = active.burst.lock().unwrap_or_else(|e| e.into_inner());
+            b.ap.stop();
+        }
+        // Wait briefly for the previous TcpListener task to drop port 8765 cleanly
+        let _ = tokio::time::timeout(Duration::from_millis(800), active.hub_task).await;
+        let _ = tokio::time::timeout(Duration::from_millis(400), active.wd_task).await;
     }
-    state.ble.lock().unwrap().stop_all();
+    state.ble.lock().unwrap_or_else(|e| e.into_inner()).stop_all();
 }
 
 #[tauri::command]
@@ -143,7 +166,9 @@ async fn create_room(
     cooldown_secs: Option<u64>,
     state: tauri::State<'_, AppState>,
 ) -> Result<RadioTelemetry, String> {
-    close_active(&state);
+    close_active_async(&state).await;
+
+    let room_id = softap::generate_room_id();
     let pin = format!("{:06}", rand::random::<u32>() % 1_000_000);
     let listener = TcpListener::bind("0.0.0.0:8765")
         .await
@@ -151,10 +176,12 @@ async fn create_room(
 
     let (tx, rx) = watch::channel(false);
     let last_transfer_ms = Arc::new(AtomicU64::new(hub::now_ms()));
-    tokio::spawn(hub::run(
+    let peer_count = Arc::new(AtomicUsize::new(0));
+    let hub_task = tokio::spawn(hub::run(
         listener,
         pin.clone(),
         last_transfer_ms.clone(),
+        peer_count.clone(),
         rx.clone(),
     ));
 
@@ -169,30 +196,36 @@ async fn create_room(
         cooldown_secs: cooldown_secs.unwrap_or(15).clamp(5, 300),
     }));
 
-    // Start in initial handshake burst so joining peers can authenticate, then auto-sleep to BLE standby
+    // Start in initial handshake burst so joining peers can authenticate
     {
-        let mut b = burst.lock().unwrap();
-        let mut ble_guard = state.ble.lock().unwrap();
-        activate_burst_inner(&pin, &mut b, &last_transfer_ms, &mut ble_guard);
+        let mut b = burst.lock().unwrap_or_else(|e| e.into_inner());
+        let mut ble_guard = state.ble.lock().unwrap_or_else(|e| e.into_inner());
+        activate_burst_inner(&room_id, &pin, &mut b, &last_transfer_ms, &mut ble_guard);
     }
 
-    // Battery-saving watchdog: shuts down Wi-Fi Direct Soft-AP after idle cooldown
-    let wd_pin = pin.clone();
+    // Battery-saving watchdog: shuts down Wi-Fi Direct Soft-AP ONLY when idle AND no guests are connected
+    let wd_rid = room_id.clone();
     let wd_burst = burst.clone();
     let wd_last = last_transfer_ms.clone();
+    let wd_peers = peer_count.clone();
     let wd_ble = state.ble.clone();
     let mut wd_stop = rx;
-    tokio::spawn(async move {
+    let wd_task = tokio::spawn(async move {
         let mut interval = tokio::time::interval(Duration::from_secs(1));
         loop {
             tokio::select! {
                 _ = interval.tick() => {
-                    let mut b = wd_burst.lock().unwrap();
+                    // Never drop active guests mid-session
+                    if wd_peers.load(Ordering::Relaxed) > 1 {
+                        wd_last.store(hub::now_ms(), Ordering::Relaxed);
+                        continue;
+                    }
+                    let mut b = wd_burst.lock().unwrap_or_else(|e| e.into_inner());
                     if b.active {
                         let idle_secs = hub::now_ms().saturating_sub(wd_last.load(Ordering::Relaxed)) / 1000;
                         if idle_secs >= b.cooldown_secs {
-                            let mut ble_guard = wd_ble.lock().unwrap();
-                            sleep_burst_inner(&wd_pin, &mut b, &mut ble_guard);
+                            let mut ble_guard = wd_ble.lock().unwrap_or_else(|e| e.into_inner());
+                            sleep_burst_inner(&wd_rid, &mut b, &mut ble_guard);
                         }
                     }
                 }
@@ -202,89 +235,116 @@ async fn create_room(
     });
 
     let telemetry = {
-        let b = burst.lock().unwrap();
-        let ble_guard = state.ble.lock().unwrap();
-        snapshot_telemetry(&pin, &b, last_transfer_ms.load(Ordering::Relaxed), &ble_guard)
+        let b = burst.lock().unwrap_or_else(|e| e.into_inner());
+        let ble_guard = state.ble.lock().unwrap_or_else(|e| e.into_inner());
+        snapshot_telemetry(
+            &room_id,
+            &pin,
+            &b,
+            last_transfer_ms.load(Ordering::Relaxed),
+            peer_count.load(Ordering::Relaxed),
+            &ble_guard,
+        )
     };
 
-    *state.room.lock().unwrap() = Some(ActiveRoom {
+    *state.room.lock().unwrap_or_else(|e| e.into_inner()) = Some(ActiveRoom {
+        room_id,
         pin,
         stop: tx,
+        hub_task,
+        wd_task,
         burst,
         last_transfer_ms,
+        peer_count,
     });
 
     Ok(telemetry)
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn wake_wifi_burst(state: tauri::State<'_, AppState>) -> Result<RadioTelemetry, String> {
-    let room_guard = state.room.lock().unwrap();
+    let room_guard = state.room.lock().unwrap_or_else(|e| e.into_inner());
     let active = room_guard.as_ref().ok_or("No active room")?;
-    let mut b = active.burst.lock().unwrap();
-    let mut ble_guard = state.ble.lock().unwrap();
-    activate_burst_inner(&active.pin, &mut b, &active.last_transfer_ms, &mut ble_guard);
+    let mut b = active.burst.lock().unwrap_or_else(|e| e.into_inner());
+    let mut ble_guard = state.ble.lock().unwrap_or_else(|e| e.into_inner());
+    activate_burst_inner(
+        &active.room_id,
+        &active.pin,
+        &mut b,
+        &active.last_transfer_ms,
+        &mut ble_guard,
+    );
     Ok(snapshot_telemetry(
+        &active.room_id,
         &active.pin,
         &b,
         active.last_transfer_ms.load(Ordering::Relaxed),
+        active.peer_count.load(Ordering::Relaxed),
         &ble_guard,
     ))
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn sleep_wifi_now(state: tauri::State<'_, AppState>) -> Result<RadioTelemetry, String> {
-    let room_guard = state.room.lock().unwrap();
+    let room_guard = state.room.lock().unwrap_or_else(|e| e.into_inner());
     let active = room_guard.as_ref().ok_or("No active room")?;
-    let mut b = active.burst.lock().unwrap();
-    let mut ble_guard = state.ble.lock().unwrap();
-    sleep_burst_inner(&active.pin, &mut b, &mut ble_guard);
+    let mut b = active.burst.lock().unwrap_or_else(|e| e.into_inner());
+    let mut ble_guard = state.ble.lock().unwrap_or_else(|e| e.into_inner());
+    sleep_burst_inner(&active.room_id, &mut b, &mut ble_guard);
     Ok(snapshot_telemetry(
+        &active.room_id,
         &active.pin,
         &b,
         active.last_transfer_ms.load(Ordering::Relaxed),
+        active.peer_count.load(Ordering::Relaxed),
         &ble_guard,
     ))
 }
 
 #[tauri::command]
 fn set_burst_cooldown(seconds: u64, state: tauri::State<'_, AppState>) -> Result<RadioTelemetry, String> {
-    let room_guard = state.room.lock().unwrap();
+    let room_guard = state.room.lock().unwrap_or_else(|e| e.into_inner());
     let active = room_guard.as_ref().ok_or("No active room")?;
-    let mut b = active.burst.lock().unwrap();
+    let mut b = active.burst.lock().unwrap_or_else(|e| e.into_inner());
     b.cooldown_secs = seconds.clamp(5, 300);
-    let ble_guard = state.ble.lock().unwrap();
+    let ble_guard = state.ble.lock().unwrap_or_else(|e| e.into_inner());
     Ok(snapshot_telemetry(
+        &active.room_id,
         &active.pin,
         &b,
         active.last_transfer_ms.load(Ordering::Relaxed),
+        active.peer_count.load(Ordering::Relaxed),
         &ble_guard,
     ))
 }
 
 #[tauri::command]
 fn get_radio_telemetry(state: tauri::State<'_, AppState>) -> Option<RadioTelemetry> {
-    let room_guard = state.room.lock().unwrap();
+    let room_guard = state.room.lock().unwrap_or_else(|e| e.into_inner());
     let active = room_guard.as_ref()?;
-    let b = active.burst.lock().unwrap();
-    let ble_guard = state.ble.lock().unwrap();
+    let b = active.burst.lock().unwrap_or_else(|e| e.into_inner());
+    let ble_guard = state.ble.lock().unwrap_or_else(|e| e.into_inner());
     Some(snapshot_telemetry(
+        &active.room_id,
         &active.pin,
         &b,
         active.last_transfer_ms.load(Ordering::Relaxed),
+        active.peer_count.load(Ordering::Relaxed),
         &ble_guard,
     ))
 }
 
 #[tauri::command]
-fn close_room(state: tauri::State<'_, AppState>) {
-    close_active(&state);
+async fn close_room(state: tauri::State<'_, AppState>) -> Result<(), String> {
+    close_active_async(&state).await;
+    let _ = tokio::task::spawn_blocking(softap::cleanup_saved_profiles).await;
+    Ok(())
 }
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 struct DiscoveredRoom {
-    pin: String,
+    room_id: String,
     ssid: String,
     source: String,
     signal: String,
@@ -293,19 +353,31 @@ struct DiscoveredRoom {
 }
 
 #[tauri::command]
-fn scan_rooms(state: tauri::State<'_, AppState>) -> Vec<DiscoveredRoom> {
-    let mut ble_guard = state.ble.lock().unwrap();
-    ble_guard.start_scanner();
-    let mut results: Vec<DiscoveredRoom> = ble_guard
-        .nearby_rooms()
+async fn scan_rooms(state: tauri::State<'_, AppState>) -> Result<Vec<DiscoveredRoom>, String> {
+    let just_started = {
+        let mut g = state.ble.lock().unwrap_or_else(|e| e.into_inner());
+        g.start_scanner()
+    };
+
+    // Give a newly-started passive BLE watcher time to hear nearby beacons without freezing UI
+    if just_started {
+        tokio::time::sleep(Duration::from_millis(2500)).await;
+    }
+
+    let ble_rooms = {
+        let ble_guard = state.ble.lock().unwrap_or_else(|e| e.into_inner());
+        ble_guard.nearby_rooms()
+    };
+
+    let mut results: Vec<DiscoveredRoom> = ble_rooms
         .into_iter()
         .map(|b| DiscoveredRoom {
-            ssid: if b.burst_active {
-                softap::dynamic_ssid(&b.room_pin, &b.burst_nonce)
+            ssid: if b.burst_active && !b.burst_nonce.is_empty() {
+                softap::dynamic_ssid(&b.room_id, &b.burst_nonce)
             } else {
-                format!("ClipRoom-{} (BLE Standby)", b.room_pin)
+                format!("ClipRoom-{} (BLE Standby)", b.room_id)
             },
-            pin: b.room_pin,
+            room_id: b.room_id,
             source: "Bluetooth LE".into(),
             signal: b.signal,
             burst_active: b.burst_active,
@@ -313,14 +385,30 @@ fn scan_rooms(state: tauri::State<'_, AppState>) -> Vec<DiscoveredRoom> {
         })
         .collect();
 
-    for net in softap::scan_burst_networks() {
+    // Run netsh Wi-Fi scan on a blocking thread pool so UI never freezes
+    let wifi_nets = tokio::task::spawn_blocking(softap::scan_burst_networks)
+        .await
+        .unwrap_or_default();
+
+    for net in wifi_nets {
         let parts: Vec<&str> = net.split('-').collect();
-        if parts.len() >= 2 && parts[1].len() == 6 {
-            let pin = parts[1].to_string();
-            let nonce = parts.get(2).copied().unwrap_or("").to_string();
-            if !results.iter().any(|r| r.pin == pin) {
+        if parts.len() >= 2 && softap::is_valid_hex4(parts[1]) {
+            let room_id = parts[1].to_ascii_uppercase();
+            let nonce = parts
+                .get(2)
+                .copied()
+                .filter(|n| softap::is_valid_hex4(n))
+                .unwrap_or("")
+                .to_ascii_uppercase();
+            if let Some(existing) = results.iter_mut().find(|r| r.room_id == room_id) {
+                if !existing.burst_active && !nonce.is_empty() {
+                    existing.burst_active = true;
+                    existing.burst_nonce = nonce;
+                    existing.ssid = net;
+                }
+            } else {
                 results.push(DiscoveredRoom {
-                    pin,
+                    room_id,
                     ssid: net,
                     source: "Wi-Fi Direct".into(),
                     signal: "High".into(),
@@ -330,12 +418,20 @@ fn scan_rooms(state: tauri::State<'_, AppState>) -> Vec<DiscoveredRoom> {
             }
         }
     }
-    results
+    Ok(results)
 }
 
 #[tauri::command]
-fn join_wifi(pin: String, nonce: Option<String>) -> Result<String, String> {
-    softap::join_burst_wifi(&pin, nonce.as_deref().unwrap_or(""))
+async fn join_wifi(
+    room_id: Option<String>,
+    pin: String,
+    nonce: Option<String>,
+) -> Result<String, String> {
+    let rid = room_id.unwrap_or_default();
+    let n = nonce.unwrap_or_default();
+    tokio::task::spawn_blocking(move || softap::join_burst_wifi(&rid, &pin, &n))
+        .await
+        .map_err(|e| format!("Wi-Fi join task failed: {e}"))?
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]

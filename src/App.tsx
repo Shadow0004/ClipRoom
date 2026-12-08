@@ -4,7 +4,15 @@ import { readText, writeText, clear } from '@tauri-apps/plugin-clipboard-manager
 
 type Sig = 'High' | 'Mid' | 'Low';
 type Peer = { id: string; name: string; pingMs: number; signal: Sig };
-type FileInfo = { name: string; size: number; pct: number; sha?: string; url?: string; ok?: boolean };
+type FileInfo = {
+  name: string;
+  size: number;
+  pct: number;
+  sha?: string;
+  url?: string;
+  ok?: boolean;
+  err?: string;
+};
 type Msg = {
   key: string;
   sys?: boolean;
@@ -17,6 +25,7 @@ type Msg = {
   t: string;
 };
 type RadioTelemetry = {
+  roomId: string;
   pin: string;
   ip: string;
   bleAvailable: boolean;
@@ -28,9 +37,10 @@ type RadioTelemetry = {
   apError: string | null;
   secondsRemaining: number;
   cooldownSecs: number;
+  connectedGuests: number;
 };
 type DiscoveredRoom = {
-  pin: string;
+  roomId: string;
   ssid: string;
   source: string;
   signal: Sig;
@@ -38,6 +48,7 @@ type DiscoveredRoom = {
   burstNonce: string;
 };
 type Incoming = { chunks: Uint8Array[]; got: number; size: number; sha: string; pct: number };
+type ConnState = 'connected' | 'reconnecting' | 'disconnected';
 
 const hex = (b: ArrayBuffer | Uint8Array) =>
   Array.from(b instanceof Uint8Array ? b : new Uint8Array(b), (x) => x.toString(16).padStart(2, '0')).join('');
@@ -45,6 +56,7 @@ const clock = () => new Date().toLocaleTimeString([], { hour: '2-digit', minute:
 const fmt = (n: number) => (n > 1e6 ? (n / 1e6).toFixed(1) + ' MB' : n > 1e3 ? (n / 1e3).toFixed(0) + ' KB' : n + ' B');
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 const CHUNK = 64 * 1024;
+const MAX_FILE_BYTES = 100 * 1024 * 1024; // 100 MB safety ceiling (matches hub.rs)
 
 const TAGLINES = [
   "Clipboard Share: Sharing is caring... unless it's your browser history.",
@@ -111,11 +123,13 @@ export default function App() {
   const [egg, setEgg] = useState<string | null>(null);
   const [tab, setTab] = useState<'host' | 'join'>('host');
   const [name, setName] = useState('');
+  const [roomIdIn, setRoomIdIn] = useState('');
   const [pinIn, setPinIn] = useState('');
   const [nonceIn, setNonceIn] = useState('');
   const [hostIp, setHostIp] = useState('192.168.137.1');
   const [skipWifi, setSkip] = useState(false);
   const [rooms, setRooms] = useState<DiscoveredRoom[]>([]);
+  const [scanning, setScanning] = useState(false);
   const [busy, setBusy] = useState('');
   const [err, setErr] = useState('');
   const [radio, setRadio] = useState<RadioTelemetry | null>(null);
@@ -130,20 +144,66 @@ export default function App() {
   const [draft, setDraft] = useState('');
   const [toast, setToast] = useState('');
   const [drop, setDrop] = useState(false);
+  const [connState, setConnState] = useState<ConnState>('connected');
 
   const ws = useRef<WebSocket | null>(null);
   const me = useRef('');
   const nameR = useRef('');
   const tgt = useRef('ALL');
   const autoR = useRef(false);
+  const isHostR = useRef(false);
+  const screenR = useRef<'lobby' | 'room'>('lobby');
+  const radioR = useRef<RadioTelemetry | null>(null);
   const inc = useRef(new Map<string, Incoming>());
   const last = useRef('');
+  const writingClip = useRef(false);
+  const blobUrls = useRef<string[]>([]);
+  const toastTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const reconnectAbort = useRef(false);
+  const reconnecting = useRef(false);
+  const activeJoinParams = useRef<{ host: string; code: string; roomId: string; skipWifi: boolean } | null>(null);
   const fileIn = useRef<HTMLInputElement>(null);
   const endRef = useRef<HTMLDivElement>(null);
 
+  useEffect(() => {
+    radioR.current = radio;
+  }, [radio]);
+
+  useEffect(() => {
+    isHostR.current = isHost;
+  }, [isHost]);
+
+  useEffect(() => {
+    screenR.current = screen;
+  }, [screen]);
+
+  const revokeAllBlobs = () => {
+    for (const url of blobUrls.current) {
+      URL.revokeObjectURL(url);
+    }
+    blobUrls.current = [];
+  };
+
+  useEffect(() => {
+    return () => {
+      reconnectAbort.current = true;
+      if (toastTimer.current) clearTimeout(toastTimer.current);
+      revokeAllBlobs();
+      const s = ws.current;
+      if (s) {
+        s.onclose = null;
+        s.close();
+      }
+    };
+  }, []);
+
   const flash = (t: string) => {
+    if (toastTimer.current) clearTimeout(toastTimer.current);
     setToast(t);
-    setTimeout(() => setToast(''), 1400);
+    toastTimer.current = setTimeout(() => {
+      setToast('');
+      toastTimer.current = null;
+    }, 1600);
   };
   const add = (m: Omit<Msg, 't'>) => setMsgs((l) => [...l, { ...m, t: clock() }]);
   const sys = (text: string) => add({ key: crypto.randomUUID(), sys: true, to: 'ALL', text });
@@ -154,7 +214,7 @@ export default function App() {
     endRef.current?.scrollIntoView();
   }, [msgs]);
 
-  // Poll host radio telemetry every 1s to show live BLE Standby vs Rotating Wi-Fi Burst status
+  // Poll host radio telemetry every 1s to show live BLE Standby vs Wi-Fi status
   useEffect(() => {
     if (screen !== 'room' || !isHost) return;
     const t = setInterval(async () => {
@@ -167,20 +227,46 @@ export default function App() {
   }, [screen, isHost]);
 
   async function copySecretAware(text: string, isSecret?: boolean) {
-    await writeText(text);
-    flash('Copied to clipboard');
-    if (isSecret) setTimeout(() => clear().catch(() => { }), 30000);
+    writingClip.current = true;
+    try {
+      await writeText(text);
+      last.current = text;
+      flash(isSecret ? 'Copied (auto-clears in 30s)' : 'Copied to clipboard');
+      if (isSecret) {
+        setTimeout(async () => {
+          try {
+            // Only wipe if the secret is still what's on the clipboard
+            if ((await readText()) === text) {
+              writingClip.current = true;
+              await clear();
+              last.current = '';
+              writingClip.current = false;
+            }
+          } catch {
+            writingClip.current = false;
+          }
+        }, 30000);
+      }
+    } finally {
+      writingClip.current = false;
+    }
   }
+
+  const pick = (id: string) => {
+    setTarget(id);
+    tgt.current = id;
+  };
 
   async function onFrame(d: string | ArrayBuffer) {
     if (typeof d !== 'string') {
       const u = new Uint8Array(d);
+      if (u.length < 16) return;
       const id = hex(u.slice(0, 16));
       const f = inc.current.get(id);
       if (!f) return;
       f.chunks.push(u.slice(16));
       f.got += u.length - 16;
-      const pct = f.size ? Math.floor((f.got / f.size) * 100) : 100;
+      const pct = f.size ? Math.min(100, Math.floor((f.got / f.size) * 100)) : 100;
       if (pct !== f.pct) {
         f.pct = pct;
         patch(id, { pct });
@@ -189,20 +275,35 @@ export default function App() {
         inc.current.delete(id);
         const blob = new Blob(f.chunks as BlobPart[]);
         const sha = hex(await crypto.subtle.digest('SHA-256', await blob.arrayBuffer()));
+        const url = URL.createObjectURL(blob);
+        blobUrls.current.push(url);
         patch(id, {
           pct: 100,
           ok: sha === f.sha,
           sha: sha.slice(0, 12) + '…',
-          url: URL.createObjectURL(blob),
+          url,
         });
       }
       return;
     }
-    const m = JSON.parse(d);
+    let m: Record<string, any>;
+    try {
+      m = JSON.parse(d);
+    } catch {
+      return;
+    }
     if (m.type === 'PEER_LIST') {
-      setPeers((m.peers as Peer[]).filter((p) => p.id !== me.current));
+      const nextPeers = (m.peers as Peer[]).filter((p) => p.id !== me.current);
+      setPeers(nextPeers);
+      // Auto-reset DM target if the selected peer left the room
+      if (tgt.current !== 'ALL' && !nextPeers.some((p) => p.id === tgt.current)) {
+        pick('ALL');
+        sys('Selected peer left — switched back to Everyone.');
+      }
     } else if (m.type === 'PING') {
-      ws.current?.send(JSON.stringify({ type: 'PONG', sentAtEpochMs: m.sentAtEpochMs }));
+      if (ws.current?.readyState === WebSocket.OPEN) {
+        ws.current.send(JSON.stringify({ type: 'PONG', sentAtEpochMs: m.sentAtEpochMs }));
+      }
     } else if (m.type === 'CLIPBOARD_MSG') {
       add({
         key: m.msgId,
@@ -212,10 +313,10 @@ export default function App() {
         secret: m.isSecret,
       });
       if (autoR.current) {
-        last.current = m.text;
         copySecretAware(m.text, m.isSecret).catch(() => { });
       }
     } else if (m.type === 'FILE_OFFER') {
+      if (m.fileSize > MAX_FILE_BYTES) return;
       inc.current.set(m.fileId, { chunks: [], got: 0, size: m.fileSize, sha: m.sha256, pct: 0 });
       add({
         key: m.fileId,
@@ -223,6 +324,58 @@ export default function App() {
         to: m.targetId === 'ALL' ? 'ALL' : 'ME',
         file: { name: m.fileName, size: m.fileSize, pct: 0 },
       });
+    } else if (m.type === 'FILE_ABORT') {
+      inc.current.delete(m.fileId);
+      patch(m.fileId, { ok: false, err: m.reason || 'Transfer interrupted' });
+    } else if (m.type === 'FILE_REJECT') {
+      patch(m.fileId, { ok: false, err: m.reason || 'Rejected by hub' });
+    }
+  }
+
+  async function autoReconnectGuest() {
+    if (reconnecting.current || isHostR.current || screenR.current !== 'room') return;
+    const params = activeJoinParams.current;
+    if (!params) return;
+    reconnecting.current = true;
+    reconnectAbort.current = false;
+    setConnState('reconnecting');
+    sys('Connection lost — attempting to reconnect automatically…');
+
+    for (let attempt = 1; attempt <= 10; attempt++) {
+      if (reconnectAbort.current || screenR.current !== 'room') break;
+      try {
+        // If using Wi-Fi Direct, check BLE/Wi-Fi for a freshly rotated burst SSID for this roomId
+        if (!params.skipWifi && params.roomId) {
+          try {
+            const found = await invoke<DiscoveredRoom[]>('scan_rooms');
+            const match = found.find((r) => r.roomId.toUpperCase() === params.roomId.toUpperCase() && r.burstActive);
+            if (match && match.burstNonce) {
+              await invoke<string>('join_wifi', {
+                roomId: match.roomId,
+                pin: params.code,
+                nonce: match.burstNonce,
+              });
+            }
+          } catch { }
+        }
+        await connect(params.host, params.code);
+        setConnState('connected');
+        sys('Reconnected to room.');
+        reconnecting.current = false;
+        return;
+      } catch (e) {
+        if (/PIN|attempts/.test(String(e))) {
+          sys(`Reconnect stopped: ${e instanceof Error ? e.message : String(e)}`);
+          break;
+        }
+        await sleep(Math.min(4000, 1200 + attempt * 400));
+      }
+    }
+
+    reconnecting.current = false;
+    if (!reconnectAbort.current && screenR.current === 'room') {
+      setConnState('disconnected');
+      sys('Could not reconnect automatically. Click Reconnect when host is ready.');
     }
   }
 
@@ -237,16 +390,31 @@ export default function App() {
         if (!ok) rej(new Error('Cannot reach the host'));
       };
       s.onclose = () => {
-        if (ok) sys('Socket closed (Wi-Fi burst slept or disconnected). Re-join when burst wakes.');
-        else rej(new Error('Connection closed'));
+        if (ok) {
+          if (ws.current === s) ws.current = null;
+          setConnState('disconnected');
+          if (!isHostR.current && screenR.current === 'room' && !reconnectAbort.current) {
+            autoReconnectGuest();
+          } else {
+            sys('Room socket closed.');
+          }
+        } else {
+          rej(new Error('Connection closed'));
+        }
       };
       s.onmessage = (e) => {
         if (!ok && typeof e.data === 'string') {
-          const m = JSON.parse(e.data);
+          let m: Record<string, any>;
+          try {
+            m = JSON.parse(e.data);
+          } catch {
+            return;
+          }
           if (m.type === 'AUTH_OK') {
             ok = true;
             me.current = m.peerId;
             ws.current = s;
+            setConnState('connected');
             res();
             return;
           }
@@ -262,10 +430,13 @@ export default function App() {
   }
 
   function enter(code: string, host: boolean, note?: string) {
+    reconnectAbort.current = false;
     setPin(code);
     setIsHost(host);
+    isHostR.current = host;
     setTarget('ALL');
     tgt.current = 'ALL';
+    setConnState('connected');
     setMsgs([
       {
         key: 's0',
@@ -273,28 +444,30 @@ export default function App() {
         to: 'ALL',
         t: clock(),
         text: host
-          ? `Room ${code} active. Hybrid Eco Mode: BLE standby + rotating Wi-Fi Direct bursts.`
+          ? `Room ${code} active. Wi-Fi stays awake while guests are connected and auto-sleeps when alone.`
           : `Joined room ${code}.`,
       },
       ...(note ? [{ key: 's1', sys: true, to: 'ALL', t: clock(), text: note }] : []),
     ]);
     setScreen('room');
+    screenR.current = 'room';
   }
 
   async function hostRoom() {
     setErr('');
     setBusy('Starting BLE beacon & initial Wi-Fi Direct burst…');
-    nameR.current = name || 'Host';
+    nameR.current = name.trim() || 'Host';
     try {
       const tel = await invoke<RadioTelemetry>('create_room', { cooldownSecs: cooldown });
       setRadio(tel);
+      radioR.current = tel;
       await connect('127.0.0.1', tel.pin);
       enter(
         tel.pin,
         true,
         tel.apError
           ? `Soft-AP notice: ${tel.apError}`
-          : `Burst #${tel.burstEpoch} SSID: ${tel.ssid} (auto-sleeps after ${tel.cooldownSecs}s idle)`
+          : `Room ID: ${tel.roomId} · SSID: ${tel.ssid} (auto-sleeps after ${tel.cooldownSecs}s idle when alone)`
       );
     } catch (e) {
       setErr(e instanceof Error ? e.message : String(e));
@@ -302,20 +475,43 @@ export default function App() {
     setBusy('');
   }
 
+  async function scanNearbyRooms() {
+    setErr('');
+    setScanning(true);
+    try {
+      const found = await invoke<DiscoveredRoom[]>('scan_rooms');
+      setRooms(found);
+      if (found.length === 0) {
+        setErr('No nearby ClipRoom hosts found yet. Make sure host Wi-Fi/BLE is active, or tick LAN mode.');
+      }
+    } catch (e) {
+      setRooms([]);
+      setErr(e instanceof Error ? e.message : String(e));
+    }
+    setScanning(false);
+  }
+
   async function joinRoom() {
     setErr('');
-    nameR.current = name || 'Guest';
+    nameR.current = name.trim() || 'Guest';
+    const cleanHost = hostIp.trim() || '192.168.137.1';
+    const cleanRid = roomIdIn.trim().toUpperCase();
     try {
       if (!skipWifi) {
-        setBusy(`Connecting to dynamic burst SSID for PIN ${pinIn}…`);
-        const joinedSsid = await invoke<string>('join_wifi', { pin: pinIn, nonce: nonceIn || null });
+        setBusy(`Connecting to Wi-Fi burst${cleanRid ? ` for room ${cleanRid}` : ''}…`);
+        const joinedSsid = await invoke<string>('join_wifi', {
+          roomId: cleanRid || null,
+          pin: pinIn,
+          nonce: nonceIn && nonceIn !== '0000' ? nonceIn : null,
+        });
         setBusy(`Connected to ${joinedSsid}, opening room socket…`);
       }
       let lastErr: unknown = new Error('Could not connect');
       for (let i = 1; i <= 8; i++) {
         setBusy(`Handshaking with host (${i}/8)…`);
         try {
-          await connect(hostIp, pinIn);
+          await connect(cleanHost, pinIn);
+          activeJoinParams.current = { host: cleanHost, code: pinIn, roomId: cleanRid, skipWifi };
           enter(pinIn, false);
           setBusy('');
           return;
@@ -333,34 +529,55 @@ export default function App() {
   }
 
   async function leave() {
+    reconnectAbort.current = true;
+    reconnecting.current = false;
+    activeJoinParams.current = null;
     const s = ws.current;
     ws.current = null;
     if (s) {
       s.onclose = null;
       s.close();
     }
-    if (isHost) await invoke('close_room');
+    if (isHostR.current) {
+      try {
+        await invoke('close_room');
+      } catch { }
+    }
+    inc.current.clear();
+    revokeAllBlobs();
     setPeers([]);
     setMsgs([]);
     setRadio(null);
+    radioR.current = null;
+    setConnState('disconnected');
     setScreen('lobby');
+    screenR.current = 'lobby';
   }
 
   async function ensureBurstAwake() {
-    if (!isHost) return;
+    if (!isHostR.current) return;
     try {
-      const prevEpoch = radio?.burstEpoch ?? 0;
+      const prevEpoch = radioR.current?.burstEpoch ?? 0;
       const tel = await invoke<RadioTelemetry>('wake_wifi_burst');
       setRadio(tel);
+      radioR.current = tel;
       if (tel.burstEpoch > prevEpoch && !tel.apError) {
         sys(`Wi-Fi Burst #${tel.burstEpoch} awake → New SSID: ${tel.ssid}`);
       }
     } catch { }
   }
 
-  async function share(text: string, isSecret: boolean) {
-    if (!text || ws.current?.readyState !== 1) return;
+  async function share(text: string, isSecret: boolean): Promise<boolean> {
+    if (!text) return false;
+    if (ws.current?.readyState !== WebSocket.OPEN) {
+      flash('Not connected — wait for reconnect');
+      return false;
+    }
     await ensureBurstAwake();
+    if (ws.current?.readyState !== WebSocket.OPEN) {
+      flash('Socket closed while sending');
+      return false;
+    }
     const msgId = crypto.randomUUID();
     ws.current.send(
       JSON.stringify({
@@ -375,18 +592,34 @@ export default function App() {
       })
     );
     add({ key: msgId, me: true, to: tgt.current, text, secret: isSecret });
+    return true;
   }
 
-  function send() {
-    share(draft.trim(), secret);
-    setDraft('');
-    setSecret(false);
+  async function send() {
+    const trimmed = draft.trim();
+    if (!trimmed) return;
+    const ok = await share(trimmed, secret);
+    if (ok) {
+      setDraft('');
+      setSecret(false);
+    }
   }
 
   async function sendFile(f: File) {
     const s = ws.current;
-    if (!s) return;
+    if (!s || s.readyState !== WebSocket.OPEN) {
+      flash('Not connected — cannot send file');
+      return;
+    }
+    if (f.size > MAX_FILE_BYTES) {
+      flash(`File too large (max ${MAX_FILE_BYTES / (1024 * 1024)} MB)`);
+      return;
+    }
     await ensureBurstAwake();
+    if (s.readyState !== WebSocket.OPEN) {
+      flash('Connection lost before transfer started');
+      return;
+    }
     const fullBuf = await f.arrayBuffer();
     const sha = hex(await crypto.subtle.digest('SHA-256', fullBuf));
     const idb = crypto.getRandomValues(new Uint8Array(16));
@@ -405,6 +638,10 @@ export default function App() {
     add({ key: fid, me: true, to: tgt.current, file: { name: f.name, size: f.size, pct: 0, sha: sha.slice(0, 12) + '…' } });
     let pct = 0;
     for (let o = 0; o === 0 || o < fullBuf.byteLength; o += CHUNK) {
+      if (s.readyState !== WebSocket.OPEN) {
+        patch(fid, { ok: false, err: 'Disconnected mid-transfer' });
+        return;
+      }
       while (s.bufferedAmount > 1 << 20) await sleep(15);
       const c = new Uint8Array(fullBuf, o, Math.min(CHUNK, fullBuf.byteLength - o));
       const fr = new Uint8Array(16 + c.length);
@@ -429,9 +666,10 @@ export default function App() {
       })
       .catch(() => { });
     const id = setInterval(async () => {
+      if (writingClip.current) return;
       try {
         const c = await readText();
-        if (c && c !== last.current) {
+        if (!writingClip.current && c && c !== last.current) {
           last.current = c;
           share(c, false);
         }
@@ -441,10 +679,6 @@ export default function App() {
   }, [auto, screen]);
 
   const nameOf = (id: string) => (id === 'ALL' ? 'Everyone' : peers.find((p) => p.id === id)?.name ?? 'peer');
-  const pick = (id: string) => {
-    setTarget(id);
-    tgt.current = id;
-  };
 
   if (screen === 'lobby') {
     return (
@@ -477,7 +711,7 @@ export default function App() {
           {tab === 'host' ? (
             <>
               <label className="fmeta row-between">
-                <span>Wi-Fi burst auto-sleep timer (saves battery):</span>
+                <span>Wi-Fi auto-sleep timer (when no guests):</span>
                 <select
                   className="sel-box"
                   value={cooldown}
@@ -498,34 +732,42 @@ export default function App() {
               <div>
                 {rooms.map((r) => (
                   <button
-                    key={r.pin + r.source}
-                    className={'net' + (pinIn === r.pin ? ' sel' : '')}
+                    key={r.roomId + r.source}
+                    className={'net' + (roomIdIn === r.roomId ? ' sel' : '')}
                     onClick={() => {
-                      setPinIn(r.pin);
-                      setNonceIn(r.burstNonce);
+                      setRoomIdIn(r.roomId);
+                      setNonceIn(r.burstActive && r.burstNonce !== '0000' ? r.burstNonce : '');
+                      if (!r.burstActive) {
+                        setErr(`Room ${r.roomId} is in BLE Standby — ask host to wake Wi-Fi before joining.`);
+                      } else {
+                        setErr('');
+                      }
                     }}
                   >
                     <b>{r.ssid}</b> · <small>{r.source} ({r.signal})</small>
                   </button>
                 ))}
               </div>
-              <button
-                className="btn ghost"
-                onClick={async () => {
-                  try {
-                    setRooms(await invoke<DiscoveredRoom[]>('scan_rooms'));
-                  } catch {
-                    setRooms([]);
-                  }
-                }}
-              >
-                Scan BLE &amp; Wi-Fi Direct rooms
+              <button className="btn ghost" disabled={scanning || !!busy} onClick={scanNearbyRooms}>
+                {scanning ? 'Scanning BLE & Wi-Fi Direct…' : 'Scan BLE & Wi-Fi Direct rooms'}
               </button>
+              {!skipWifi && (
+                <input
+                  className="t mono"
+                  maxLength={4}
+                  placeholder="Room ID (4 hex, auto-filled by Scan)"
+                  value={roomIdIn}
+                  onChange={(e) => {
+                    setRoomIdIn(e.target.value.replace(/[^0-9a-fA-F]/g, '').toUpperCase());
+                    setNonceIn('');
+                  }}
+                />
+              )}
               <input
                 className="t mono"
                 inputMode="numeric"
                 maxLength={6}
-                placeholder="6-digit PIN"
+                placeholder="Secret 6-digit PIN (from host)"
                 value={pinIn}
                 onChange={(e) => setPinIn(e.target.value.replace(/\D/g, ''))}
               />
@@ -582,16 +824,21 @@ export default function App() {
     <div className="room">
       <aside className="side">
         <div className="top">
-          <div className="fmeta">Room PIN</div>
+          <div className="fmeta">Secret Room PIN</div>
           <div className="code mono">{pin}</div>
           {isHost && radio && (
             <div className="eco-box">
               <div className={'eco-pill ' + (radio.wifiBurstActive ? 'burst' : 'sleep')}>
                 {radio.wifiBurstActive
-                  ? `Wi-Fi Burst #${radio.burstEpoch} (${radio.secondsRemaining}s)`
+                  ? radio.connectedGuests > 0
+                    ? `Wi-Fi Active (${radio.connectedGuests} guest${radio.connectedGuests > 1 ? 's' : ''})`
+                    : `Wi-Fi Burst #${radio.burstEpoch} (${radio.secondsRemaining}s)`
                   : 'BLE Eco Standby (Wi-Fi Off)'}
               </div>
               <div className="fmeta mono" style={{ marginTop: 6 }}>
+                Room ID: {radio.roomId} · IP: {radio.ip}
+              </div>
+              <div className="fmeta mono">
                 {radio.wifiBurstActive ? `SSID: ${radio.ssid}` : 'Hotspot sleeping to save battery'}
               </div>
               {radio.wifiBurstActive && radio.passphrase && (
@@ -601,7 +848,11 @@ export default function App() {
                 {radio.wifiBurstActive ? (
                   <button
                     className="mini-btn"
-                    onClick={async () => setRadio(await invoke<RadioTelemetry>('sleep_wifi_now'))}
+                    onClick={async () => {
+                      const tel = await invoke<RadioTelemetry>('sleep_wifi_now');
+                      setRadio(tel);
+                      radioR.current = tel;
+                    }}
                   >
                     Sleep Wi-Fi
                   </button>
@@ -613,7 +864,15 @@ export default function App() {
               </div>
             </div>
           )}
-          {!isHost && <div className="fmeta">Connected to host · {hostIp}:8765</div>}
+          {!isHost && (
+            <div className="fmeta">
+              {connState === 'connected'
+                ? `Connected to host · ${hostIp}:8765`
+                : connState === 'reconnecting'
+                  ? 'Reconnecting to host…'
+                  : 'Disconnected from host'}
+            </div>
+          )}
         </div>
 
         <div className="peers">
@@ -626,7 +885,7 @@ export default function App() {
           </button>
           {peers.map((p) => (
             <button key={p.id} className={'peer' + (target === p.id ? ' on' : '')} onClick={() => pick(p.id)}>
-              <div className="av">{p.name[0]}</div>
+              <div className="av">{p.name[0] || '?'}</div>
               <div className="pi">
                 <b>{p.name}</b>
                 <small className="mono">{p.pingMs} ms</small>
@@ -653,6 +912,11 @@ export default function App() {
       >
         <div className="head">
           <h3>Room workspace</h3>
+          {!isHost && connState !== 'connected' && (
+            <button className="mini-btn em" disabled={connState === 'reconnecting'} onClick={autoReconnectGuest}>
+              {connState === 'reconnecting' ? 'Reconnecting…' : 'Reconnect'}
+            </button>
+          )}
           <button className={'sw' + (auto ? ' on' : '')} onClick={() => setAuto(!auto)}>
             Auto-sync clipboard
             <i />
@@ -687,11 +951,13 @@ export default function App() {
                     </div>
                     <div className="fmeta">
                       {fmt(m.file.size)} ·{' '}
-                      {m.file.pct < 100
-                        ? m.file.pct + '%'
-                        : m.file.ok === false
-                          ? 'SHA-256 mismatch, discard'
-                          : 'Verified ' + (m.file.sha ?? '')}
+                      {m.file.err
+                        ? m.file.err
+                        : m.file.pct < 100
+                          ? m.file.pct + '%'
+                          : m.file.ok === false
+                            ? 'SHA-256 mismatch, discard'
+                            : 'Verified ' + (m.file.sha ?? '')}
                       {m.file.url && m.file.ok && (
                         <>
                           {' '}
@@ -714,7 +980,7 @@ export default function App() {
           <div className="tgt">
             {target === 'ALL' ? (
               <>
-                Sending to <b>Everyone</b> (wakes Wi-Fi burst on send)
+                Sending to <b>Everyone</b>
               </>
             ) : (
               <>
@@ -723,7 +989,7 @@ export default function App() {
             )}
           </div>
           <div className="row">
-            <button className="ic" title="Attach file" onClick={() => fileIn.current?.click()}>
+            <button className="ic" title="Attach file (max 100 MB)" onClick={() => fileIn.current?.click()}>
               ＋
             </button>
             <input

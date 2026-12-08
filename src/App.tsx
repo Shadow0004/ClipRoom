@@ -77,9 +77,38 @@ function pickTagline(exclude?: string): string {
   return next;
 }
 
+const DEV_NAME = "Arijeet";
+
+const SANSKRIT_JOKES = [
+  "🤣 Chal Nikal",
+  "😂 Sach mein maan liya? Compiler nahi, pandit ji chahiye phir toh!",
+  "💀 Bhai Rust hai yeh... Sanskrit mein likhta toh abhi tak shloka debug kar raha hota.",
+  "🤣 Sapne suhane ladakpan ke... ab wapas jaa aur file bhej.",
+  "😂 NASA wale bahut khatarnak hain, par itne bhi nahi!",
+  "🤡 Bro really clicked 'Sanskrit' expecting a Vedic compiler.",
+  "💀 Error 404: Sanskrit.exe not found. Powered by pure Rust & caffeine instead.",
+  "😂 Kahan se aate hain yeh log? Chup chaap Ctrl+C, Ctrl+V kar!",
+  "🤣 Aap chronology samajhiye — pehle Rust, phir React, Sanskrit sirf hype ke liye hai.",
+  "👀 Caught in 4K! Thought you found a secret Vedas-to-Binary transpiler?",
+  "😂 Control Uday, control! Itna curious mat ban, wapas lobby jaa.",
+  "💀 Semicolon bhoolne pe toh Rust rula deta hai, Sanskrit mein toh shraap lag jata.",
+  "🤣 Humse na ho payega bhai... yeh sab Rust aur TypeScript ka chakkar hai.",
+  "😂 Bilkul ricks nahi lene ka — seedha wapas jaake apna kaam kar.",
+  "🤣 Nice try! Next update mein binary ko Morse code mein compile karenge."
+];
+
+function pickSanskritJoke(exclude?: string): string {
+  const last = exclude ?? localStorage.getItem('cliproom_last_egg') ?? '';
+  const pool = SANSKRIT_JOKES.filter((j) => j !== last);
+  const next = pool[Math.floor(Math.random() * pool.length)] ?? SANSKRIT_JOKES[0];
+  localStorage.setItem('cliproom_last_egg', next);
+  return next;
+}
+
 export default function App() {
   const [screen, setScreen] = useState<'lobby' | 'room'>('lobby');
   const [tagline, setTagline] = useState(() => pickTagline());
+  const [egg, setEgg] = useState<string | null>(null);
   const [tab, setTab] = useState<'host' | 'join'>('host');
   const [name, setName] = useState('');
   const [pinIn, setPinIn] = useState('');
@@ -518,6 +547,33 @@ export default function App() {
           {busy && <div className="fmeta">{busy}</div>}
           {err && <div className="err">{err}</div>}
         </div>
+        <footer className="dev-footer">
+          Developed by <b>{DEV_NAME}</b>{' '}
+          <button
+            type="button"
+            className="egg-link"
+            onClick={() => setEgg(pickSanskritJoke())}
+          >
+            using Sanskrit
+          </button>
+        </footer>
+        {egg && (
+          <div className="egg-page" onClick={() => setEgg(null)}>
+            <div className="egg-card" onClick={(e) => e.stopPropagation()}>
+              <div className="egg-tag mono">SANSKRIT COMPILER v0.0.0</div>
+              <h2 className="egg-text">{egg}</h2>
+              <div className="egg-actions">
+                <button
+                  type="button"
+                  className="btn"
+                  onClick={() => setEgg(null)}
+                >
+                  Wapas Jao
+                </button>
+              </div>
+            </div>
+          </div>
+        )}
       </div>
     );
   }

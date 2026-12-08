@@ -13,7 +13,7 @@ Stop messaging yourself on WhatsApp, emailing yourself 2-line code snippets, or 
 * **🔢 6-Digit Room Codes:** Spin up a private room in one click and share the 6-digit PIN with the squad. No accounts, no sign-ups, no "forgot password" loops.
 * **🔋 Battery-Smart Hybrid Radio (BLE + Wi-Fi Direct):**
   * **Idle Mode:** Your Wi-Fi Direct hotspot sleeps completely (`0 mW` hotspot draw) while **Bluetooth LE (BLE)** handles low-power room presence and discovery.
-  * **Transfer Burst Mode:** The moment you send text, code, or a file, ClipRoom wakes a temporary Wi-Fi Direct Soft-AP with a **brand-new rotating SSID (`ClipRoom-<PIN>-<4HEX>`) and fresh WPA2 key** every single time.
+  * **Transfer Burst Mode:** The moment you send text, code, or a file, ClipRoom wakes a temporary Wi-Fi Direct Soft-AP with a **brand-new rotating SSID (`ClipRoom-<ROOM_ID>-<4HEX>`) and fresh WPA2 key** every single time.
   * **Auto-Cooldown Watchdog:** Once the transfer finishes and the idle timer (`10s`–`60s`) runs out, the hotspot goes right back to sleep. Peak lazy engineering.
 * **💬 WhatsApp-Style Workspace:**
   * Every shared snippet lands as a clean message bubble with the sender's name stamped on top.

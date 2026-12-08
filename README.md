@@ -110,18 +110,4 @@ Breaking up is hard, but uninstalling is easy:
 
 ---
 
-## 🗺️ Roadmap
-
-- [x] Offline 6-digit PIN rooms with private PIN / public Room ID separation
-- [x] AES-256-GCM end-to-end encrypted clipboard messages
-- [x] Programmatic Windows Wi-Fi Direct Soft-AP with rotating SSIDs & Always-On toggle
-- [x] Bluetooth LE standby beacons, guest-aware keep-alive & auto-reconnect
-- [x] Chunked file transfers up to 500 MB with SHA-256 verification & screenshot paste
-- [x] One-click Windows desktop app installer (`setup.bat`)
-- [ ] Disk-streamed multi-GB file transfers
-- [ ] Android companion app (Tauri v2 Mobile + `WifiNetworkSpecifier` / `LocalOnlyHotspot`)
-- [ ] QR code instant room join
-
----
-
 *Built with Rust, React, and a deep hatred for college Wi-Fi captive portals.*

@@ -55,6 +55,18 @@ pub fn dynamic_passphrase(room_id: &str, pin: &str, nonce: &str) -> String {
         .collect()
 }
 
+/// Best-effort LAN IP detection (independent of Wi-Fi Direct Soft-AP 192.168.137.1).
+pub fn detect_lan_ip() -> Option<String> {
+    let sock = std::net::UdpSocket::bind("0.0.0.0:0").ok()?;
+    sock.connect("8.8.8.8:80").ok()?;
+    let ip = sock.local_addr().ok()?.ip();
+    if ip.is_loopback() || ip.to_string() == "192.168.137.1" {
+        None
+    } else {
+        Some(ip.to_string())
+    }
+}
+
 /// Best-effort local IP detection for LAN / Wi-Fi Direct display.
 pub fn detect_host_ip(softap_active: bool) -> String {
     if softap_active {

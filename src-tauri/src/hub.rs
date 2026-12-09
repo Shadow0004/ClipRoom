@@ -1,11 +1,14 @@
-//! WebSocket hub: PIN auth with 60s lockout expiry, routing, PING/PONG telemetry,
-//! binary file relay with 500 MB limit + hijack protection + route cleanup + abort notices,
-//! and guest-aware transfer activity tracking for battery-saving Wi-Fi burst auto-sleep.
+//! WebSocket hub + embedded HTTP phone client:
+//! - PIN auth with 60s lockout expiry & MAX_PEERS cap
+//! - Prioritized control lane (text/ping/roster/ack) vs bounded bulk lane (backpressure)
+//! - Fixed recipient snapshots at FILE_OFFER time (no late-joiner chunk leaks)
+//! - Authenticated FILE_ACK & FILE_REJECT routing + route hijack protection + 5-min stale route expiry
+//! - Frame size ceilings (MAX_TEXT_BYTES, MAX_BIN_FRAME_BYTES)
 
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{json, Value};
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet, VecDeque},
     net::IpAddr,
     sync::{
         atomic::{AtomicU64, AtomicUsize, Ordering},
@@ -19,15 +22,19 @@ use tokio::{
 };
 use tokio_tungstenite::{accept_async, tungstenite::Message};
 
-pub const MAX_FILE_BYTES: u64 = 64 * 1024 * 1024 * 1024; // 64 GB sanity cap; the real limit is free disk space on receivers
+pub const MAX_FILE_BYTES: u64 = 64 * 1024 * 1024 * 1024; // 64 GB protocol ceiling; real limit is free disk space
+const MAX_TEXT_BYTES: usize = 2 * 1024 * 1024; // 2 MB max text/control message
+const MAX_BIN_FRAME_BYTES: usize = 128 * 1024 + 16; // 128 KB max binary chunk + 16-byte fileId header
 const LOCKOUT_MS: u64 = 60_000;
+const ROUTE_TIMEOUT_MS: u64 = 5 * 60_000; // 5 minutes idle route expiry
 const MAX_PEERS: usize = 32;
+const MAX_HISTORY: usize = 50;
 
 struct Peer {
     name: String,
-    web: bool, // joined from the phone/browser page
-    ctl: mpsc::UnboundedSender<Message>, // text, roster, ping: never stuck behind file data
-    bulk: mpsc::Sender<Message>,         // bounded: file chunks, gives TCP backpressure
+    web: bool,
+    ctl: mpsc::UnboundedSender<Message>,
+    bulk: mpsc::Sender<Message>,
     ema: f64,
     last: f64,
     jitter: f64,
@@ -37,18 +44,22 @@ struct Peer {
 
 struct FileRoute {
     sender_id: String,
-    target_id: String,
+    recipients: HashSet<String>,
+    acked_by: HashSet<String>,
     expected_bytes: u64,
     relayed_bytes: u64,
+    completed: bool,
+    last_activity_ms: u64,
 }
 
 struct Hub {
     pin: String,
     peers: HashMap<String, Peer>,
     routes: HashMap<String, FileRoute>,
-    fails: HashMap<IpAddr, (u32, u64)>, // (failed attempts, last failure timestamp ms)
+    fails: HashMap<IpAddr, (u32, u64)>,
     last_transfer_ms: Arc<AtomicU64>,
     peer_count: Arc<AtomicUsize>,
+    history: VecDeque<Value>,
 }
 
 type Shared = Arc<Mutex<Hub>>;
@@ -75,6 +86,13 @@ fn signal(p: &Peer) -> &'static str {
 }
 
 impl Hub {
+    fn push_history(&mut self, item: Value) {
+        if self.history.len() >= MAX_HISTORY {
+            self.history.pop_front();
+        }
+        self.history.push_back(item);
+    }
+
     fn send(&self, id: &str, m: Message) {
         if let Some(p) = self.peers.get(id) {
             let _ = p.ctl.send(m);
@@ -108,23 +126,53 @@ impl Hub {
     }
 
     fn abort_sender_files(&mut self, sender_id: &str) {
-        let orphaned: Vec<(String, String)> = self
+        let orphaned: Vec<(String, Vec<String>)> = self
             .routes
             .iter()
-            .filter(|(_, r)| r.sender_id == sender_id)
-            .map(|(fid, r)| (fid.clone(), r.target_id.clone()))
+            .filter(|(_, r)| r.sender_id == sender_id && !r.completed)
+            .map(|(fid, r)| (fid.clone(), r.recipients.iter().cloned().collect()))
             .collect();
-        for (fid, target) in orphaned {
+        for (fid, recips) in orphaned {
             self.routes.remove(&fid);
             let msg = txt(json!({
                 "type": "FILE_ABORT",
                 "fileId": fid,
                 "reason": "Sender disconnected mid-transfer"
             }));
-            if target == "ALL" {
-                self.broadcast(msg, Some(sender_id));
-            } else {
-                self.send(&target, msg);
+            for rid in recips {
+                self.send(&rid, msg.clone());
+            }
+        }
+        // Clean up any completed routes where this peer was the sender
+        self.routes.retain(|_, r| r.sender_id != sender_id);
+    }
+
+    fn expire_stale_routes(&mut self, now: u64) {
+        let expired: Vec<(String, String, Vec<String>, bool)> = self
+            .routes
+            .iter()
+            .filter(|(_, r)| now.saturating_sub(r.last_activity_ms) >= ROUTE_TIMEOUT_MS)
+            .map(|(fid, r)| {
+                (
+                    fid.clone(),
+                    r.sender_id.clone(),
+                    r.recipients.iter().cloned().collect(),
+                    r.completed,
+                )
+            })
+            .collect();
+        for (fid, sender_id, recips, completed) in expired {
+            self.routes.remove(&fid);
+            if !completed {
+                let msg = txt(json!({
+                    "type": "FILE_ABORT",
+                    "fileId": fid,
+                    "reason": "Transfer timed out"
+                }));
+                self.send(&sender_id, msg.clone());
+                for rid in recips {
+                    self.send(&rid, msg.clone());
+                }
             }
         }
     }
@@ -144,6 +192,7 @@ pub async fn run(
         fails: HashMap::new(),
         last_transfer_ms,
         peer_count,
+        history: VecDeque::with_capacity(MAX_HISTORY),
     }));
     let mut tick = tokio::time::interval(Duration::from_millis(2000));
     loop {
@@ -154,7 +203,14 @@ pub async fn run(
                 }
             }
             _ = tick.tick() => ping(&hub),
-            _ = stop.changed() => break,
+            _ = stop.changed() => {
+                hub.lock().unwrap_or_else(|e| e.into_inner()).broadcast(
+                    txt(json!({"type": "ROOM_CLOSED", "reason": "Room was closed by the host."})),
+                    None,
+                );
+                tokio::time::sleep(Duration::from_millis(150)).await;
+                break;
+            }
         }
     }
 }
@@ -169,21 +225,21 @@ fn ping(hub: &Shared) {
         p.waiting = true;
         let _ = p.ctl.send(txt(json!({"type": "PING", "sentAtEpochMs": n})));
     }
-    // Keep Soft-AP alive whenever at least one remote guest is connected (peers.len() > 1)
     if h.peers.len() > 1 {
         h.last_transfer_ms.store(n, Ordering::Relaxed);
     }
+    h.expire_stale_routes(n);
     h.roster();
 }
 
 const GUEST_HTML: &str = include_str!("../web/guest.html");
 
 /// Plain HTTP GET on the same port serves the browser client, so a phone needs no app:
-/// join the Wi-Fi, open http://<host-ip>:8765 .
+/// join the Wi-Fi, open http://<host-ip>:8765 (or scan the host QR code).
 async fn serve_http(mut s: TcpStream, head: &str) {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     let mut sink = [0u8; 4096];
-    let _ = s.read(&mut sink).await; // consume the request so closing is clean
+    let _ = s.read(&mut sink).await;
     let path = head.split_whitespace().nth(1).unwrap_or("/");
     let ok = path == "/" || path.starts_with("/?") || path == "/index.html";
     let (status, body) = if ok { ("200 OK", GUEST_HTML) } else { ("404 Not Found", "Not found") };
@@ -212,7 +268,7 @@ async fn conn(hub: Shared, s: TcpStream, ip: IpAddr, mut stop: watch::Receiver<b
     let Ok(Some(Ok(Message::Text(t)))) = first else { return };
     let v: Value = serde_json::from_str(&t).unwrap_or_default();
     let (ctl_tx, mut ctl_rx) = mpsc::unbounded_channel();
-    let (bulk_tx, mut bulk_rx) = mpsc::channel::<Message>(64); // 64 x 64 KB = about 4 MB per peer
+    let (bulk_tx, mut bulk_rx) = mpsc::channel::<Message>(64);
 
     let auth_result = {
         let mut h = hub.lock().unwrap_or_else(|e| e.into_inner());
@@ -228,7 +284,7 @@ async fn conn(hub: Shared, s: TcpStream, ip: IpAddr, mut stop: watch::Receiver<b
         } else if v["type"] != "AUTH_JOIN" || v["roomCode"] != h.pin.as_str() {
             let entry = h.fails.entry(ip).or_insert((0, 0));
             if entry.0 >= 3 && now.saturating_sub(entry.1) >= LOCKOUT_MS {
-                entry.0 = 0; // Previous lockout expired
+                entry.0 = 0;
             }
             entry.0 += 1;
             entry.1 = now;
@@ -275,10 +331,15 @@ async fn conn(hub: Shared, s: TcpStream, ip: IpAddr, mut stop: watch::Receiver<b
     };
 
     let _ = w.send(txt(json!({"type": "AUTH_OK", "peerId": id}))).await;
-    hub.lock().unwrap_or_else(|e| e.into_inner()).roster();
+    {
+        let h = hub.lock().unwrap_or_else(|e| e.into_inner());
+        if !h.history.is_empty() {
+            let items: Vec<Value> = h.history.iter().cloned().collect();
+            h.send(&id, txt(json!({"type": "HISTORY", "items": items})));
+        }
+        h.roster();
+    }
 
-    // Dedicated writer task so a reader blocked on backpressure never stops outbound traffic.
-    // `biased` drains the control lane first, so text is delivered immediately during big transfers.
     let mut writer = tokio::spawn(async move {
         loop {
             let m = tokio::select! {
@@ -305,7 +366,10 @@ async fn conn(hub: Shared, s: TcpStream, ip: IpAddr, mut stop: watch::Receiver<b
                 Some(Ok(Message::Close(_))) | None | Some(Err(_)) => break,
                 _ => {}
             },
-            _ = stop.changed() => break,
+            _ = stop.changed() => {
+                tokio::time::sleep(Duration::from_millis(120)).await;
+                break;
+            }
             _ = &mut writer => break,
         }
     }
@@ -318,6 +382,9 @@ async fn conn(hub: Shared, s: TcpStream, ip: IpAddr, mut stop: watch::Receiver<b
 }
 
 fn on_text(hub: &Shared, id: &str, t: &str) {
+    if t.len() > MAX_TEXT_BYTES {
+        return;
+    }
     let Ok(mut v) = serde_json::from_str::<Value>(t) else { return };
     let mut h = hub.lock().unwrap_or_else(|e| e.into_inner());
     let name = match h.peers.get(id) {
@@ -325,9 +392,10 @@ fn on_text(hub: &Shared, id: &str, t: &str) {
         None => return,
     };
     let ty = v["type"].as_str().unwrap_or("").to_string();
+    let now = now_ms();
     match ty.as_str() {
         "PONG" => {
-            let rtt = now_ms().saturating_sub(v["sentAtEpochMs"].as_u64().unwrap_or(0)) as f64;
+            let rtt = now.saturating_sub(v["sentAtEpochMs"].as_u64().unwrap_or(0)) as f64;
             if let Some(p) = h.peers.get_mut(id) {
                 p.jitter = (rtt - p.last).abs();
                 p.last = rtt;
@@ -340,53 +408,153 @@ fn on_text(hub: &Shared, id: &str, t: &str) {
                 p.missed = 0;
             }
         }
-        "CLIPBOARD_MSG" | "FILE_OFFER" | "FILE_DONE" | "FILE_ACK" => {
-            h.last_transfer_ms.store(now_ms(), Ordering::Relaxed);
+        "CLIPBOARD_MSG" => {
+            h.last_transfer_ms.store(now, Ordering::Relaxed);
             v["senderId"] = json!(id);
             v["senderName"] = json!(name);
             let target = v["targetId"].as_str().unwrap_or("ALL").to_string();
-            if ty == "FILE_OFFER" {
-                let file_size = v["fileSize"].as_u64().unwrap_or(0);
-                if file_size > MAX_FILE_BYTES {
-                    h.send(
-                        id,
-                        txt(json!({
-                            "type": "FILE_REJECT",
-                            "fileId": v["fileId"],
-                            "reason": format!("File exceeds the {} GB limit", MAX_FILE_BYTES / (1024 * 1024 * 1024))
-                        })),
-                    );
-                    return;
-                }
-                if let Some(f) = v["fileId"].as_str() {
-                    // Prevent another peer from hijacking an active broadcast fileId route
-                    if matches!(h.routes.get(f), Some(r) if r.sender_id != id) {
-                        h.send(
-                            id,
-                            txt(json!({
-                                "type": "FILE_REJECT",
-                                "fileId": f,
-                                "reason": "File ID already in use by another peer"
-                            })),
-                        );
-                        return;
-                    }
-                    h.routes.insert(
-                        f.to_string(),
-                        FileRoute {
-                            sender_id: id.to_string(),
-                            target_id: target.clone(),
-                            expected_bytes: file_size,
-                            relayed_bytes: 0,
-                        },
-                    );
-                }
+            if target == "ALL" {
+                h.push_history(v.clone());
+                h.broadcast(txt(v), Some(id));
+            } else {
+                h.send(&target, txt(v));
+            }
+        }
+        "FILE_OFFER" => {
+            h.last_transfer_ms.store(now, Ordering::Relaxed);
+            let file_size = v["fileSize"].as_u64().unwrap_or(0);
+            let Some(fid) = v["fileId"].as_str().map(|s| s.to_string()) else { return };
+            if file_size > MAX_FILE_BYTES {
+                h.send(
+                    id,
+                    txt(json!({
+                        "type": "FILE_REJECT",
+                        "fileId": fid,
+                        "reason": format!("File exceeds the {} GB limit", MAX_FILE_BYTES / (1024 * 1024 * 1024))
+                    })),
+                );
+                return;
+            }
+            if matches!(h.routes.get(&fid), Some(r) if r.sender_id != id) {
+                h.send(
+                    id,
+                    txt(json!({
+                        "type": "FILE_REJECT",
+                        "fileId": fid,
+                        "reason": "File ID already in use by another peer"
+                    })),
+                );
+                return;
+            }
+            let target = v["targetId"].as_str().unwrap_or("ALL").to_string();
+            // Snapshot exact authorized recipients at FILE_OFFER time so late joiners don't get orphan chunks
+            let recipients: HashSet<String> = if target == "ALL" {
+                h.peers.keys().filter(|pid| pid.as_str() != id).cloned().collect()
+            } else if h.peers.contains_key(&target) {
+                [target.clone()].into_iter().collect()
+            } else {
+                HashSet::new()
+            };
+            h.routes.insert(
+                fid.clone(),
+                FileRoute {
+                    sender_id: id.to_string(),
+                    recipients: recipients.clone(),
+                    acked_by: HashSet::new(),
+                    expected_bytes: file_size,
+                    relayed_bytes: 0,
+                    completed: false,
+                    last_activity_ms: now,
+                },
+            );
+            v["senderId"] = json!(id);
+            v["senderName"] = json!(name);
+            if target == "ALL" {
+                h.push_history(json!({
+                    "type": "HISTORY_FILE",
+                    "fileId": fid,
+                    "senderId": id,
+                    "senderName": name,
+                    "fileName": v["fileName"].as_str().unwrap_or("file"),
+                    "fileSize": file_size,
+                    "timestamp": now,
+                }));
             }
             let m = txt(v);
-            if target == "ALL" {
-                h.broadcast(m, Some(id));
-            } else {
-                h.send(&target, m);
+            for rid in &recipients {
+                h.send(rid, m.clone());
+            }
+        }
+        "FILE_DONE" => {
+            h.last_transfer_ms.store(now, Ordering::Relaxed);
+            let Some(fid) = v["fileId"].as_str().map(|s| s.to_string()) else { return };
+            let recips: Vec<String> = match h.routes.get_mut(&fid) {
+                Some(r) if r.sender_id == id => {
+                    r.completed = true;
+                    r.last_activity_ms = now;
+                    r.recipients.iter().cloned().collect()
+                }
+                _ => return,
+            };
+            v["senderId"] = json!(id);
+            v["senderName"] = json!(name);
+            let m = txt(v);
+            for rid in recips {
+                h.send(&rid, m.clone());
+            }
+        }
+        "FILE_ACK" | "FILE_REJECT" => {
+            // Validate that only an authorized recipient of this fileId can acknowledge or reject it
+            let Some(fid) = v["fileId"].as_str().map(|s| s.to_string()) else { return };
+            let (sender_id, done_all) = match h.routes.get_mut(&fid) {
+                Some(r) if r.recipients.contains(id) => {
+                    r.last_activity_ms = now;
+                    r.acked_by.insert(id.to_string());
+                    let all_done = r.completed && r.acked_by.len() >= r.recipients.len();
+                    (r.sender_id.clone(), all_done)
+                }
+                _ => return,
+            };
+            v["senderId"] = json!(id);
+            v["senderName"] = json!(name);
+            h.send(&sender_id, txt(v));
+            if done_all {
+                h.routes.remove(&fid);
+            }
+        }
+        "GET_HISTORY" => {
+            let items: Vec<Value> = h.history.iter().cloned().collect();
+            h.send(id, txt(json!({"type": "HISTORY", "items": items, "manual": true})));
+        }
+        "CLEAR_HISTORY" => {
+            h.history.clear();
+            h.broadcast(txt(json!({"type": "ROOM_CLEARED", "by": name})), Some(id));
+        }
+        "CLOSE_ROOM" => {
+            h.broadcast(
+                txt(json!({"type": "ROOM_CLOSED", "reason": "Room was closed by the host."})),
+                Some(id),
+            );
+        }
+        "DELETE_MSG" => {
+            if let Some(mid) = v["msgId"].as_str() {
+                let allowed = h
+                    .history
+                    .iter()
+                    .find(|it| {
+                        it["msgId"].as_str() == Some(mid) || it["fileId"].as_str() == Some(mid)
+                    })
+                    .map(|it| it["senderId"].as_str() == Some(id))
+                    .unwrap_or(true);
+                if allowed {
+                    h.history.retain(|it| {
+                        it["msgId"].as_str() != Some(mid) && it["fileId"].as_str() != Some(mid)
+                    });
+                    h.broadcast(
+                        txt(json!({"type": "MSG_DELETED", "msgId": mid, "by": name})),
+                        None,
+                    );
+                }
             }
         }
         _ => {}
@@ -394,40 +562,49 @@ fn on_text(hub: &Shared, id: &str, t: &str) {
 }
 
 async fn on_bin(hub: &Shared, id: &str, b: Vec<u8>) {
-    if b.len() < 16 {
+    if b.len() < 16 || b.len() > MAX_BIN_FRAME_BYTES {
         return;
     }
     let fid: String = b[..16].iter().map(|x| format!("{x:02x}")).collect();
     let payload_len = (b.len() - 16) as u64;
+    let now = now_ms();
 
-    // Decide routing under the lock, then release it before awaiting on bounded channels.
     let targets: Vec<mpsc::Sender<Message>> = {
         let mut h = hub.lock().unwrap_or_else(|e| e.into_inner());
-        h.last_transfer_ms.store(now_ms(), Ordering::Relaxed);
-        let (target, completed) = match h.routes.get_mut(&fid) {
+        h.last_transfer_ms.store(now, Ordering::Relaxed);
+        let (recips, overflow) = match h.routes.get_mut(&fid) {
             Some(route) if route.sender_id == id => {
+                route.last_activity_ms = now;
                 route.relayed_bytes = route.relayed_bytes.saturating_add(payload_len);
-                if route.relayed_bytes > MAX_FILE_BYTES {
-                    (route.target_id.clone(), true)
+                if route.relayed_bytes > route.expected_bytes || route.relayed_bytes > MAX_FILE_BYTES {
+                    (route.recipients.iter().cloned().collect::<Vec<_>>(), true)
                 } else {
-                    (route.target_id.clone(), route.relayed_bytes >= route.expected_bytes)
+                    if route.relayed_bytes == route.expected_bytes {
+                        route.completed = true;
+                    }
+                    (route.recipients.iter().cloned().collect::<Vec<_>>(), false)
                 }
             }
             _ => return,
         };
-        let t: Vec<mpsc::Sender<Message>> = if target == "ALL" {
-            h.peers.iter().filter(|(pid, _)| pid.as_str() != id).map(|(_, p)| p.bulk.clone()).collect()
-        } else {
-            h.peers.get(&target).map(|p| vec![p.bulk.clone()]).unwrap_or_default()
-        };
-        if completed {
+        if overflow {
             h.routes.remove(&fid);
+            let msg = txt(json!({
+                "type": "FILE_ABORT",
+                "fileId": fid,
+                "reason": "Sender exceeded declared file size"
+            }));
+            for rid in recips {
+                h.send(&rid, msg.clone());
+            }
+            return;
         }
-        t
+        recips
+            .into_iter()
+            .filter_map(|rid| h.peers.get(&rid).map(|p| p.bulk.clone()))
+            .collect()
     };
 
-    // Awaiting here stops us reading the sender's socket, so TCP pushes back on the sender
-    // instead of the host buffering the whole file in RAM.
     let m = Message::Binary(b);
     for t in targets {
         let _ = t.send(m.clone()).await;

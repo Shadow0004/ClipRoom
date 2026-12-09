@@ -192,6 +192,22 @@ powershell -NoProfile -ExecutionPolicy Bypass -Command ^
   "$sc2.TargetPath = $exe; $sc2.WorkingDirectory = $dir; $sc2.IconLocation = $ico; " ^
   "$sc2.Description = 'ClipRoom Offline Clipboard and File Share'; $sc2.Save();"
 
+:: ------------------------------------------------------------------
+:: STAGE 5.5: Configure Windows Firewall for ClipRoom Port 8765
+:: ------------------------------------------------------------------
+echo [FIREWALL] Checking Windows Firewall rule for ClipRoom TCP port 8765...
+netsh advfirewall firewall show rule name="ClipRoom Port 8765" >nul 2>nul
+if errorlevel 1 (
+    netsh advfirewall firewall add rule name="ClipRoom Port 8765" dir=in action=allow protocol=TCP localport=8765 profile=any >nul 2>nul
+    if errorlevel 1 (
+        echo [INFO] Run setup.bat as Administrator once (or allow ClipRoom on first launch) to open TCP 8765 automatically.
+    ) else (
+        echo [OK] Added Windows Firewall allow rule for TCP port 8765.
+    )
+) else (
+    echo [OK] Windows Firewall rule for TCP port 8765 already exists.
+)
+
 echo.
 echo ==================================================================
 echo   ClipRoom is now installed as a standard Windows Desktop App

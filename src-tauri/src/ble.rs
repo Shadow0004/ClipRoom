@@ -13,6 +13,7 @@ pub struct BlePeerBeacon {
     pub bluetooth_addr: String,
     pub room_id: String,
     pub burst_active: bool,
+    pub static_wifi: bool,
     pub burst_epoch: u8,
     pub burst_nonce: String,
     pub rssi: i16,
@@ -40,7 +41,7 @@ fn rssi_to_signal(rssi: i16) -> &'static str {
 /// Encodes compact 12-byte ClipRoom v2 manufacturer payload (never includes PIN):
 /// [0..2] = b"CR", [2..6] = 4 ASCII hex room_id chars, [6] = flags (bit0: burst_active),
 /// [7] = burst_epoch, [8..12] = 4 ASCII hex nonce chars (or b"0000" in standby).
-pub fn encode_beacon_payload(room_id: &str, burst_active: bool, epoch: u8, nonce: &str) -> Vec<u8> {
+pub fn encode_beacon_payload(room_id: &str, burst_active: bool, static_wifi: bool, epoch: u8, nonce: &str) -> Vec<u8> {
     let mut buf = Vec::with_capacity(12);
     buf.extend_from_slice(b"CR");
     let rid = room_id.to_ascii_uppercase();
@@ -48,7 +49,8 @@ pub fn encode_beacon_payload(room_id: &str, burst_active: bool, epoch: u8, nonce
     for i in 0..4 {
         buf.push(*rid_bytes.get(i).unwrap_or(&b'0'));
     }
-    buf.push(if burst_active { 1 } else { 0 });
+    let flags = (if burst_active { 1 } else { 0 }) | (if static_wifi { 2 } else { 0 });
+    buf.push(flags);
     buf.push(epoch);
     let n = nonce.to_ascii_uppercase();
     let nonce_bytes = n.as_bytes();
@@ -67,6 +69,7 @@ pub fn decode_beacon_payload(data: &[u8], addr: String, rssi: i16) -> Option<Ble
         return None;
     }
     let burst_active = (data[6] & 1) == 1;
+    let static_wifi = (data[6] & 2) == 2;
     let burst_epoch = data[7];
     let raw_nonce = std::str::from_utf8(&data[8..12]).ok()?.to_ascii_uppercase();
     if !raw_nonce.chars().all(|c| c.is_ascii_hexdigit()) {
@@ -81,6 +84,7 @@ pub fn decode_beacon_payload(data: &[u8], addr: String, rssi: i16) -> Option<Ble
         bluetooth_addr: addr,
         room_id,
         burst_active,
+        static_wifi,
         burst_epoch,
         burst_nonce,
         rssi,
@@ -137,7 +141,7 @@ impl BleControlRadio {
     }
 
     #[cfg(windows)]
-    pub fn start_host_beacon(&mut self, room_id: &str, burst_active: bool, epoch: u8, nonce: &str) {
+    pub fn start_host_beacon(&mut self, room_id: &str, burst_active: bool, static_wifi: bool, epoch: u8, nonce: &str) {
         use windows::Devices::Bluetooth::Advertisement::{
             BluetoothLEAdvertisement, BluetoothLEAdvertisementPublisher,
             BluetoothLEManufacturerData,
@@ -146,7 +150,7 @@ impl BleControlRadio {
 
         self.stop_publisher();
         let build = || -> windows::core::Result<BluetoothLEAdvertisementPublisher> {
-            let payload = encode_beacon_payload(room_id, burst_active, epoch, nonce);
+            let payload = encode_beacon_payload(room_id, burst_active, static_wifi, epoch, nonce);
             let writer = DataWriter::new()?;
             writer.WriteBytes(&payload)?;
             let ibuf = writer.DetachBuffer()?;
@@ -181,7 +185,7 @@ impl BleControlRadio {
     }
 
     #[cfg(not(windows))]
-    pub fn start_host_beacon(&mut self, room_id: &str, burst_active: bool, epoch: u8, nonce: &str) {
+    pub fn start_host_beacon(&mut self, room_id: &str, burst_active: bool, static_wifi: bool, epoch: u8, nonce: &str) {
         self.available = false;
         self.status_note = if burst_active {
             format!("Room {room_id} Burst #{epoch} ({nonce}) active (LAN/OS Wi-Fi mode)")

@@ -1,3 +1,4 @@
+import QRCode from 'qrcode';
 import { Sha256 } from './sha256';
 import { openSink, freeSpace, purgeStore, type Sink } from './diskstore';
 import { useEffect, useRef, useState } from 'react';
@@ -16,6 +17,8 @@ type FileInfo = {
   err?: string;
   isImage?: boolean;
   delivered?: boolean;
+  acks?: string[];
+  expectedAcks?: number;
 };
 type Msg = {
   key: string;
@@ -33,6 +36,8 @@ type RadioTelemetry = {
   roomId: string;
   pin: string;
   ip: string;
+  lanIp: string | null;
+  staticWifi: boolean;
   bleAvailable: boolean;
   bleStatus: string;
   wifiBurstActive: boolean;
@@ -51,6 +56,7 @@ type DiscoveredRoom = {
   source: string;
   signal: Sig;
   burstActive: boolean;
+  staticWifi?: boolean;
   burstNonce: string;
 };
 type Incoming = {
@@ -142,7 +148,7 @@ function pickTagline(exclude?: string): string {
   return next;
 }
 
-const APP_VERSION = "0.4.2";
+const APP_VERSION = "0.5.0";
 const DEV_NAME = "Arijeet";
 
 const SANSKRIT_JOKES = [
@@ -173,7 +179,7 @@ function pickSanskritJoke(exclude?: string): string {
 
 export default function App() {
   const [screen, setScreen] = useState<'lobby' | 'room'>('lobby');
-  const [tagline, setTagline] = useState(() => pickTagline());
+  const [tagline] = useState(() => pickTagline());
   const [egg, setEgg] = useState<string | null>(null);
   const [tab, setTab] = useState<'host' | 'join'>('host');
   const [rememberName, setRememberName] = useState(() => localStorage.getItem('cliproom_remember_name') === '1');
@@ -188,7 +194,10 @@ export default function App() {
   const [hostIp, setHostIp] = useState('192.168.137.1');
   const [skipWifi, setSkip] = useState(false);
   const [alwaysOnPref, setAlwaysOnPref] = useState(false);
-  const [staticWifi, setStaticWifi] = useState(() => localStorage.getItem('cliproom_static_wifi') !== '0');
+  const [staticWifi, setStaticWifi] = useState(() => localStorage.getItem('cliproom_static_wifi') === '1');
+  const [showQr, setShowQr] = useState(false);
+  const [qrTab, setQrTab] = useState<'wifi' | 'room' | 'lan'>('wifi');
+  const [qrSvg, setQrSvg] = useState('');
   const [rooms, setRooms] = useState<DiscoveredRoom[]>([]);
   const [scanning, setScanning] = useState(false);
   const [busy, setBusy] = useState('');
@@ -208,6 +217,8 @@ export default function App() {
   const [secret, setSecret] = useState(false);
   const [draft, setDraft] = useState('');
   const [toast, setToast] = useState('');
+  const [confirmClear, setConfirmClear] = useState(false);
+  const [undoItem, setUndoItem] = useState<{ text: string; secret: boolean; to: string } | null>(null);
   const [drop, setDrop] = useState(false);
   const [connState, setConnState] = useState<ConnState>('connected');
 
@@ -225,6 +236,7 @@ export default function App() {
   const writingClip = useRef(false);
   const blobUrls = useRef<string[]>([]);
   const fileBlobs = useRef(new Map<string, Blob>());
+  const seenMsgIds = useRef<Set<string>>(new Set());
   const frameQ = useRef<Promise<void>>(Promise.resolve());
   const hasWebPeer = useRef(false);
   useEffect(() => {
@@ -278,6 +290,7 @@ export default function App() {
 
   const flash = (t: string, ms = 1800) => {
     if (toastTimer.current) clearTimeout(toastTimer.current);
+    setUndoItem(null);
     setToast(t);
     toastTimer.current = setTimeout(() => {
       setToast('');
@@ -292,6 +305,25 @@ export default function App() {
   useEffect(() => {
     endRef.current?.scrollIntoView();
   }, [msgs]);
+
+  useEffect(() => {
+    if (!showQr || !radio) {
+      setQrSvg('');
+      return;
+    }
+    let payload = '';
+    if (qrTab === 'wifi') {
+      const esc = (v: string) => v.replace(/([\\;,:"])/g, '\\$1');
+      payload = `WIFI:T:WPA;S:${esc(radio.ssid)};P:${esc(radio.passphrase)};;`;
+    } else if (qrTab === 'lan' && radio.lanIp) {
+      payload = `http://${radio.lanIp}:8765/?pin=${pin}`;
+    } else {
+      payload = `http://${radio.ip}:8765/?pin=${pin}`;
+    }
+    QRCode.toString(payload, { type: 'svg', margin: 2, width: 220, color: { dark: '#000000', light: '#ffffff' } })
+      .then((svg) => setQrSvg(svg))
+      .catch(() => setQrSvg(''));
+  }, [showQr, qrTab, radio?.ssid, radio?.passphrase, radio?.ip, radio?.lanIp, pin]);
 
   // Poll host radio telemetry every 1s to show live BLE Standby vs Wi-Fi status
   useEffect(() => {
@@ -373,7 +405,16 @@ export default function App() {
       if (!f) return;
       const data = u.subarray(16);
       f.hasher.update(data);
-      f.sink.write(data);
+      try {
+        await f.sink.write(data);
+      } catch {
+        inc.current.delete(id);
+        patch(id, { ok: false, err: 'Disk write failed (is the disk full?)' });
+        if (ws.current?.readyState === WebSocket.OPEN && f.from) {
+          ws.current.send(JSON.stringify({ type: 'FILE_REJECT', fileId: id, targetId: f.from, reason: 'Disk write failed on recipient' }));
+        }
+        return;
+      }
       f.got += data.length;
       const pct = f.size ? Math.min(99, Math.floor((f.got / f.size) * 100)) : 99;
       if (pct !== f.pct) {
@@ -418,7 +459,55 @@ export default function App() {
       if (ws.current?.readyState === WebSocket.OPEN) {
         ws.current.send(JSON.stringify({ type: 'PONG', sentAtEpochMs: m.sentAtEpochMs }));
       }
+    } else if (m.type === 'ROOM_CLOSED') {
+      const reason = m.reason || 'Room was closed by the host.';
+      void leave().then(() => setErr(reason));
+    } else if (m.type === 'ROOM_CLEARED') {
+      fileBlobs.current.clear();
+      seenMsgIds.current.clear();
+      revokeAllBlobs();
+      setMsgs([{ key: crypto.randomUUID(), sys: true, to: 'ALL', t: clock(), text: `${m.by || 'Host'} cleared room messages.` }]);
+    } else if (m.type === 'MSG_DELETED') {
+      if (m.msgId) {
+        seenMsgIds.current.delete(m.msgId);
+        setMsgs((prev) => prev.filter((x) => x.key !== m.msgId));
+      }
+    } else if (m.type === 'HISTORY') {
+      let loaded = 0;
+      for (const it of (m.items ?? []) as any[]) {
+        const k: string | undefined = it.msgId || it.fileId;
+        if (k && seenMsgIds.current.has(k)) continue;
+        if (k) seenMsgIds.current.add(k);
+        if (it.type === 'CLIPBOARD_MSG') {
+          let text: string = it.text ?? '';
+          let enc = false;
+          if (it.enc && it.iv && it.ct && roomKeyR.current) {
+            try {
+              text = await decryptText(roomKeyR.current, it.iv, it.ct);
+              enc = true;
+            } catch {
+              text = '[Unable to decrypt message]';
+            }
+          }
+          add({
+            key: it.msgId || crypto.randomUUID(),
+            me: it.senderName === nameR.current,
+            from: it.senderName,
+            to: 'ALL',
+            text,
+            secret: !!it.isSecret,
+            enc,
+          });
+          loaded++;
+        } else if (it.type === 'HISTORY_FILE') {
+          sys(`📎 ${it.senderName || 'Peer'} shared ${it.fileName || 'file'} (${fmt(it.fileSize || 0)}) earlier`);
+          loaded++;
+        }
+      }
+      if (loaded > 0) flash(`Loaded ${loaded} past item${loaded === 1 ? '' : 's'}`);
+      else if (m.manual) flash('History is up to date');
     } else if (m.type === 'CLIPBOARD_MSG') {
+      if (m.msgId) seenMsgIds.current.add(m.msgId);
       let text: string = m.text ?? '';
       let enc = false;
       if (m.enc && m.iv && m.ct && roomKeyR.current) {
@@ -451,7 +540,11 @@ export default function App() {
       });
       const free = await freeSpace();
       if (free !== null && free < m.fileSize * 1.02 + 50 * 1024 * 1024) {
-        patch(key, { ok: false, err: `Not enough free disk space (${Math.floor(free / 1048576)} MB available)` });
+        const reason = `Not enough free disk space (${Math.floor(free / 1048576)} MB available)`;
+        patch(key, { ok: false, err: reason });
+        if (ws.current?.readyState === WebSocket.OPEN && m.senderId) {
+          ws.current.send(JSON.stringify({ type: 'FILE_REJECT', fileId: key, targetId: m.senderId, reason }));
+        }
         return;
       }
       const sink = await openSink(key);
@@ -467,9 +560,18 @@ export default function App() {
       }
     } else if (m.type === 'FILE_ACK') {
       if (m.ok) {
-        patch(m.fileId, { ok: true, delivered: true });
+        setMsgs((l) =>
+          l.map((x) => {
+            if (x.key !== m.fileId || !x.file) return x;
+            const prevAcks = x.file.acks ?? [];
+            const who = String(m.senderId || m.senderName || 'peer');
+            const nextAcks = prevAcks.includes(who) ? prevAcks : [...prevAcks, who];
+            const exp = x.file.expectedAcks ?? 1;
+            return { ...x, file: { ...x.file, ok: true, acks: nextAcks, delivered: nextAcks.length >= exp } };
+          })
+        );
       } else {
-        patch(m.fileId, { ok: false, err: 'Recipient SHA-256 mismatch' });
+        patch(m.fileId, { ok: false, err: `${m.senderName || 'Recipient'}: SHA-256 mismatch` });
       }
     } else if (m.type === 'FILE_ABORT') {
       inc.current.get(m.fileId)?.sink.abort();
@@ -496,7 +598,8 @@ export default function App() {
           try {
             const found = await invoke<DiscoveredRoom[]>('scan_rooms');
             stopGuestScan();
-            const match = found.find((r) => r.roomId.toUpperCase() === params.roomId.toUpperCase() && r.burstActive);
+            if (reconnectAbort.current || screenR.current !== 'room') break;
+            const match = found.find((r) => r.roomId.toUpperCase() === params.roomId.toUpperCase() && r.burstActive && !r.staticWifi);
             if (match && match.burstNonce) {
               await invoke<string>('join_wifi', {
                 roomId: match.roomId,
@@ -506,7 +609,12 @@ export default function App() {
             }
           } catch { }
         }
+        if (reconnectAbort.current || screenR.current !== 'room') break;
         await connect(params.host, params.code);
+        if (reconnectAbort.current || screenR.current !== 'room') {
+          ws.current?.close();
+          break;
+        }
         setConnState('connected');
         sys('Reconnected to room.');
         reconnecting.current = false;
@@ -682,6 +790,7 @@ export default function App() {
     nameR.current = name.trim() || 'Guest';
     const cleanHost = hostIp.trim() || '192.168.137.1';
     const cleanRid = roomIdIn.trim().toUpperCase();
+    let joinedDirectWifi = false;
     try {
       if (!skipWifi) {
         setBusy(`Connecting to Wi-Fi burst${cleanRid ? ` for room ${cleanRid}` : ''}…`);
@@ -690,6 +799,7 @@ export default function App() {
           pin: pinIn,
           nonce: nonceIn && nonceIn !== '0000' ? nonceIn : null,
         });
+        joinedDirectWifi = true;
         setBusy(`Connected to ${joinedSsid}, opening room socket…`);
       }
       let lastErr: unknown = new Error('Could not connect');
@@ -709,6 +819,9 @@ export default function App() {
       }
       throw lastErr;
     } catch (e) {
+      if (joinedDirectWifi) {
+        invoke('leave_wifi').catch(() => { });
+      }
       setErr(e instanceof Error ? e.message : String(e));
     }
     setBusy('');
@@ -725,6 +838,12 @@ export default function App() {
     const s = ws.current;
     ws.current = null;
     if (s) {
+      if (isHostR.current && s.readyState === WebSocket.OPEN) {
+        try {
+          s.send(JSON.stringify({ type: 'CLOSE_ROOM' }));
+        } catch { }
+        await new Promise((r) => setTimeout(r, 120));
+      }
       s.onclose = null;
       s.close();
     }
@@ -740,6 +859,7 @@ export default function App() {
     inc.current.forEach((f) => f.sink.abort());
     inc.current.clear();
     fileBlobs.current.clear();
+    seenMsgIds.current.clear();
     revokeAllBlobs();
     setMePeer(null);
     void purgeStore();
@@ -755,9 +875,38 @@ export default function App() {
   }
 
   function clearStream() {
+    setConfirmClear(true);
+  }
+
+  function doClearStream() {
+    setConfirmClear(false);
     fileBlobs.current.clear();
+    seenMsgIds.current.clear();
     revokeAllBlobs();
-    setMsgs([{ key: crypto.randomUUID(), sys: true, to: 'ALL', t: clock(), text: 'Cleared local room history.' }]);
+    if (isHostR.current && ws.current?.readyState === WebSocket.OPEN) {
+      ws.current.send(JSON.stringify({ type: 'CLEAR_HISTORY' }));
+    }
+    setMsgs([{ key: crypto.randomUUID(), sys: true, to: 'ALL', t: clock(), text: isHostR.current ? 'Cleared room messages for everyone.' : 'Cleared local room history.' }]);
+  }
+
+  function deleteMessage(m: Msg) {
+    if (ws.current?.readyState === WebSocket.OPEN) {
+      ws.current.send(JSON.stringify({ type: 'DELETE_MSG', msgId: m.key }));
+    }
+    seenMsgIds.current.delete(m.key);
+    setMsgs((prev) => prev.filter((x) => x.key !== m.key));
+    if (m.text) {
+      setUndoItem({ text: m.text, secret: !!m.secret, to: m.to });
+      setToast('Message deleted');
+      if (toastTimer.current) clearTimeout(toastTimer.current);
+      toastTimer.current = setTimeout(() => {
+        setToast('');
+        setUndoItem(null);
+        toastTimer.current = null;
+      }, 5000);
+    } else {
+      flash('Message deleted');
+    }
   }
 
   async function ensureBurstAwake() {
@@ -785,6 +934,7 @@ export default function App() {
       return false;
     }
     const msgId = crypto.randomUUID();
+    seenMsgIds.current.add(msgId);
     let payload: Record<string, unknown> = {
       type: 'CLIPBOARD_MSG',
       msgId,
@@ -854,7 +1004,8 @@ export default function App() {
         sha256: '',
       })
     );
-    add({ key: fid, me: true, to: tg, file: { name: f.name, size: f.size, pct: 0, isImage, url: previewUrl } });
+    const expectedAcks = tg === 'ALL' ? Math.max(1, peers.length) : 1;
+    add({ key: fid, me: true, to: tg, file: { name: f.name, size: f.size, pct: 0, isImage, url: previewUrl, acks: [], expectedAcks } });
     const hasher = new Sha256();
     const frame = (part: Uint8Array) => {
       const fr = new Uint8Array(16 + part.length);
@@ -1031,14 +1182,7 @@ export default function App() {
           ⚙️
         </button>
         <h1>ClipRoom</h1>
-        <p
-          className="sub"
-          style={{ cursor: 'pointer', userSelect: 'none' }}
-          title="Click for another one"
-          onClick={() => setTagline((prev) => pickTagline(prev))}
-        >
-          {tagline}
-        </p>
+        <p className="sub">{tagline}</p>
         <div className="card">
           <input
             className="t"
@@ -1117,7 +1261,7 @@ export default function App() {
                     localStorage.setItem('cliproom_static_wifi', v ? '1' : '0');
                   }}
                 />{' '}
-                Keep same Wi-Fi name &amp; password on this PC (easy phone reconnect)
+                Static Wi-Fi for phones (same SSID/key every session; best with QR)
               </label>
               <button className="btn" disabled={!!busy} onClick={hostRoom}>
                 Host offline room
@@ -1133,7 +1277,9 @@ export default function App() {
                     onClick={() => {
                       setRoomIdIn(r.roomId);
                       setNonceIn(r.burstActive && r.burstNonce !== '0000' ? r.burstNonce : '');
-                      if (!r.burstActive) {
+                      if (r.staticWifi) {
+                        setErr(`Room ${r.roomId} uses Static Wi-Fi — connect to its SSID manually (or scan host QR) and tick LAN mode.`);
+                      } else if (!r.burstActive) {
                         setErr(`Room ${r.roomId} is in BLE Standby — ask host to wake Wi-Fi before joining.`);
                       } else {
                         setErr('');
@@ -1293,12 +1439,42 @@ export default function App() {
               <div
                 className="fmeta mono"
                 style={{ cursor: 'pointer', marginTop: 4 }}
-                title="Click to copy phone browser URL"
+                title="Click to copy Hotspot URL"
                 onClick={() => copySecretAware(`http://${radio.ip}:8765`, false)}
               >
-                Phone: http://{radio.ip}:8765
+                Hotspot: http://{radio.ip}:8765
               </div>
-              <div className="eco-actions">
+              {radio.lanIp && (
+                <div
+                  className="fmeta mono"
+                  style={{ cursor: 'pointer' }}
+                  title="Click to copy same-Wi-Fi LAN URL"
+                  onClick={() => copySecretAware(`http://${radio.lanIp}:8765`, false)}
+                >
+                  LAN: http://{radio.lanIp}:8765
+                </div>
+              )}
+              <div className="eco-actions" style={{ flexWrap: 'wrap' }}>
+                {radio.wifiBurstActive && (
+                  <button
+                    className={'mini-btn' + (showQr && qrTab === 'wifi' ? ' em' : '')}
+                    onClick={() => {
+                      if (showQr && qrTab === 'wifi') setShowQr(false);
+                      else { setQrTab('wifi'); setShowQr(true); }
+                    }}
+                  >
+                    Wi-Fi QR
+                  </button>
+                )}
+                <button
+                  className={'mini-btn' + (showQr && (qrTab === 'room' || qrTab === 'lan') ? ' em' : '')}
+                  onClick={() => {
+                    if (showQr && (qrTab === 'room' || qrTab === 'lan')) setShowQr(false);
+                    else { setQrTab(radio.wifiBurstActive ? 'room' : radio.lanIp ? 'lan' : 'room'); setShowQr(true); }
+                  }}
+                >
+                  Room URL QR
+                </button>
                 <button
                   className={'mini-btn' + (radio.alwaysOn ? ' em' : '')}
                   onClick={async () => {
@@ -1422,6 +1598,21 @@ export default function App() {
             Auto-sync clipboard
             <i />
           </button>
+          {!isHost && (
+            <button
+              className="btn ghost"
+              title="Load past room messages"
+              onClick={() => {
+                if (ws.current?.readyState === WebSocket.OPEN) {
+                  ws.current.send(JSON.stringify({ type: 'GET_HISTORY' }));
+                } else {
+                  flash('Not connected');
+                }
+              }}
+            >
+              History
+            </button>
+          )}
           <button className="btn ghost" title="Clear local messages" onClick={clearStream}>
             Clear
           </button>
@@ -1452,6 +1643,19 @@ export default function App() {
                 <div className="who">
                   {m.me ? `You → ${nameOf(m.to)}` : `${m.from} → ${m.to === 'ALL' ? 'Everyone' : 'You'}`} · {m.t}
                   {m.enc && ' · E2EE'}
+                  {m.me && (
+                    <button
+                      type="button"
+                      className="del-btn"
+                      title="Delete message for everyone"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        deleteMessage(m);
+                      }}
+                    >
+                      Delete
+                    </button>
+                  )}
                 </div>
                 {m.secret && <div className="lock">Sensitive: clipboard clears after 30 s</div>}
                 {m.text}
@@ -1473,7 +1677,7 @@ export default function App() {
                           : m.file.ok === false
                             ? 'SHA-256 mismatch, discard'
                             : m.me
-                              ? (m.file.delivered ? 'Delivered & verified ✓ ' : 'Sent ') + (m.file.sha ?? '')
+                              ? (m.file.delivered ? 'Delivered & verified ✓ ' : (m.file.acks && m.file.acks.length > 0 ? `Delivered (${m.file.acks.length}/${m.file.expectedAcks ?? 1}) ` : 'Sent ')) + (m.file.sha ?? '')
                               : 'Verified ' + (m.file.sha ?? '')}
                       {m.file.ok && fileBlobs.current.has(m.key) && (
                         <>
@@ -1563,7 +1767,83 @@ export default function App() {
           </div>
         </div>
       </section>
-      {toast && <div className="toast">{toast}</div>}
+      {showQr && radio && (
+        <div className="egg-page" onClick={() => setShowQr(false)}>
+          <div className="egg-card qr-card" onClick={(e) => e.stopPropagation()}>
+            <div className="egg-tag mono">
+              {qrTab === 'wifi' ? `CONNECT WI-FI · ${radio.ssid}` : `OPEN ROOM URL · PIN ${pin}`}
+            </div>
+            <div className="qr-box" dangerouslySetInnerHTML={{ __html: qrSvg }} />
+            <div className="fmeta">
+              {qrTab === 'wifi'
+                ? `Scan with your phone camera to join ${radio.ssid}, then open Room URL QR.`
+                : qrTab === 'lan'
+                  ? `Same router Wi-Fi: opens http://${radio.lanIp}:8765 with PIN ${pin} pre-filled.`
+                  : `Hotspot: opens http://${radio.ip}:8765 with PIN ${pin} pre-filled.`}
+            </div>
+            {qrTab !== 'wifi' && radio.lanIp && (
+              <button
+                type="button"
+                className="mini-btn"
+                onClick={() => setQrTab(qrTab === 'room' ? 'lan' : 'room')}
+              >
+                {qrTab === 'room'
+                  ? `On same router Wi-Fi? Switch to LAN (${radio.lanIp})`
+                  : `Using ClipRoom Hotspot? Switch to ${radio.ip}`}
+              </button>
+            )}
+            <div className="egg-actions">
+              <button type="button" className="btn" onClick={() => setShowQr(false)}>
+                Close
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+      {confirmClear && (
+        <div className="egg-page" onClick={() => setConfirmClear(false)}>
+          <div className="egg-card" onClick={(e) => e.stopPropagation()}>
+            <div className="egg-tag">CONFIRM CLEAR</div>
+            <div className="egg-text" style={{ fontSize: 20 }}>{isHost ? 'Clear messages for everyone?' : 'Clear local messages?'}</div>
+            <div className="fmeta">
+              {isHost
+                ? 'This will permanently erase the chat stream on your PC and all connected devices, and clear room history.'
+                : 'This will clear the messages currently shown on your screen.'}
+            </div>
+            <div className="egg-actions">
+              <button type="button" className="btn ghost" onClick={() => setConfirmClear(false)}>
+                Cancel
+              </button>
+              <button type="button" className="btn danger" onClick={doClearStream}>
+                {isHost ? 'Clear for everyone' : 'Clear'}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+      {toast && (
+        <div className="toast" style={undoItem ? { pointerEvents: 'auto' } : undefined}>
+          {toast}
+          {undoItem && (
+            <button
+              type="button"
+              className="toast-undo"
+              onClick={() => {
+                const item = undoItem;
+                setUndoItem(null);
+                setToast('');
+                const prevTgt = tgt.current;
+                tgt.current = item.to;
+                void share(item.text, item.secret).finally(() => {
+                  tgt.current = prevTgt;
+                });
+              }}
+            >
+              Undo
+            </button>
+          )}
+        </div>
+      )}
     </div>
   );
 }

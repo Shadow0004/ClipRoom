@@ -60,6 +60,8 @@ struct RadioTelemetry {
     room_id: String,
     pin: String,
     ip: String,
+    lan_ip: Option<String>,
+    static_wifi: bool,
     ble_available: bool,
     ble_status: String,
     wifi_burst_active: bool,
@@ -106,6 +108,8 @@ fn snapshot_telemetry(
         room_id: room_id.to_string(),
         pin: pin.to_string(),
         ip: softap::detect_host_ip(burst.active && burst.ap_error.is_none()),
+        lan_ip: softap::detect_lan_ip(),
+        static_wifi: burst.static_ssid.is_some(),
         ble_available: ble.is_available(),
         ble_status: ble.status(),
         wifi_burst_active: burst.active,
@@ -157,7 +161,7 @@ fn activate_burst_inner(
             burst.passphrase = passphrase;
             burst.ap = ap;
             burst.ap_error = None;
-            ble.start_host_beacon(room_id, true, burst.epoch, &nonce);
+            ble.start_host_beacon(room_id, true, burst.static_ssid.is_some(), burst.epoch, &nonce);
         }
         Err(e) => {
             // Keep burst.active = false on failure so Wake New SSID can retry cleanly
@@ -167,7 +171,7 @@ fn activate_burst_inner(
             burst.passphrase.clear();
             burst.ap = softap::SoftAp::none();
             burst.ap_error = Some(e);
-            ble.start_host_beacon(room_id, false, burst.epoch, "0000");
+            ble.start_host_beacon(room_id, false, burst.static_ssid.is_some(), burst.epoch, "0000");
         }
     }
 }
@@ -182,7 +186,7 @@ fn sleep_burst_inner(room_id: &str, burst: &mut BurstState, ble: &mut ble::BleCo
     burst.nonce.clear();
     burst.ssid = "Sleeping (BLE Eco Standby)".into();
     burst.passphrase.clear();
-    ble.start_host_beacon(room_id, false, burst.epoch, "0000");
+    ble.start_host_beacon(room_id, false, burst.static_ssid.is_some(), burst.epoch, "0000");
 }
 
 async fn close_active_async(state: &AppState) {
@@ -442,6 +446,7 @@ struct DiscoveredRoom {
     source: String,
     signal: String,
     burst_active: bool,
+    static_wifi: bool,
     burst_nonce: String,
 }
 
@@ -464,7 +469,9 @@ async fn scan_rooms(state: tauri::State<'_, AppState>) -> Result<Vec<DiscoveredR
     let mut results: Vec<DiscoveredRoom> = ble_rooms
         .into_iter()
         .map(|b| DiscoveredRoom {
-            ssid: if b.burst_active && !b.burst_nonce.is_empty() {
+            ssid: if b.static_wifi {
+                format!("ClipRoom-{} (Static Wi-Fi — join manually or LAN)", b.room_id)
+            } else if b.burst_active && !b.burst_nonce.is_empty() {
                 softap::dynamic_ssid(&b.room_id, &b.burst_nonce)
             } else {
                 format!("ClipRoom-{} (BLE Standby)", b.room_id)
@@ -473,7 +480,8 @@ async fn scan_rooms(state: tauri::State<'_, AppState>) -> Result<Vec<DiscoveredR
             source: "Bluetooth LE".into(),
             signal: b.signal,
             burst_active: b.burst_active,
-            burst_nonce: b.burst_nonce,
+            static_wifi: b.static_wifi,
+            burst_nonce: if b.static_wifi { String::new() } else { b.burst_nonce },
         })
         .collect();
 
@@ -504,6 +512,7 @@ async fn scan_rooms(state: tauri::State<'_, AppState>) -> Result<Vec<DiscoveredR
                     source: "Wi-Fi Direct".into(),
                     signal: "High".into(),
                     burst_active: true,
+                    static_wifi: false,
                     burst_nonce: nonce,
                 });
             }
@@ -673,6 +682,21 @@ pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_clipboard_manager::init())
         .manage(AppState::default())
+        .on_window_event(|window, event| {
+            if let tauri::WindowEvent::CloseRequested { .. } = event {
+                use tauri::Manager;
+                let state = window.state::<AppState>();
+                if let Some(active) = state.room.lock().unwrap_or_else(|e| e.into_inner()).take() {
+                    let _ = active.stop.send(true);
+                    let b = active.burst.lock().unwrap_or_else(|e| e.into_inner());
+                    b.ap.stop();
+                }
+                state.ble.lock().unwrap_or_else(|e| e.into_inner()).stop_all();
+                if let Some(sess) = state.guest_wifi.lock().unwrap_or_else(|e| e.into_inner()).take() {
+                    softap::leave_burst_wifi(&sess);
+                };
+            }
+        })
         .invoke_handler(tauri::generate_handler![
             create_room,
             wake_wifi_burst,

@@ -54,6 +54,24 @@ button {
     color: var(--mut)
 }
 
+label.fmeta:has(input[type="checkbox"]) {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    cursor: pointer;
+    user-select: none;
+    line-height: 1.35
+}
+
+label.fmeta input[type="checkbox"] {
+    margin: 0;
+    width: 15px;
+    height: 15px;
+    flex-shrink: 0;
+    accent-color: var(--em);
+    cursor: pointer
+}
+
 .err {
     color: var(--rd);
     font-size: 13px;
@@ -138,10 +156,17 @@ button {
 .btn {
     background: var(--em);
     color: #00130c;
-    border: 0;
+    border: 1px solid transparent;
     border-radius: 12px;
     padding: 11px 18px;
-    font-weight: 600
+    font-weight: 600;
+    transition: border-color .15s, box-shadow .15s, filter .15s
+}
+
+.btn:hover:not(:disabled) {
+    border-color: #fff;
+    box-shadow: 0 0 0 1px rgba(255, 255, 255, .45);
+    filter: brightness(1.06)
 }
 
 .btn:disabled {
@@ -152,6 +177,23 @@ button {
     background: none;
     border: 1px solid var(--line);
     color: var(--tx)
+}
+
+.btn.ghost:hover:not(:disabled) {
+    border-color: var(--em);
+    color: var(--em);
+    box-shadow: none;
+    filter: none
+}
+
+.btn.danger {
+    background: var(--rd);
+    color: #fff
+}
+
+.btn.danger:hover:not(:disabled) {
+    border-color: #fff;
+    box-shadow: 0 0 0 1px rgba(255, 255, 255, .45)
 }
 
 .net {
@@ -471,7 +513,38 @@ button {
     width: 46px;
     border-radius: 12px;
     border: 1px solid var(--line);
-    background: #000
+    background: #000;
+    transition: border-color .15s, color .15s
+}
+
+.ic:hover:not(:disabled) {
+    border-color: var(--em);
+    color: var(--em)
+}
+
+.del-btn {
+    margin-left: 8px;
+    background: none;
+    border: 0;
+    color: rgba(255, 255, 255, .55);
+    font-size: 11px;
+    padding: 0 4px;
+    border-radius: 4px
+}
+
+.del-btn:hover {
+    color: #fca5a5
+}
+
+.toast-undo {
+    margin-left: 10px;
+    background: #00130c;
+    color: var(--em);
+    border: 0;
+    border-radius: 99px;
+    padding: 2px 10px;
+    font-size: 12px;
+    font-weight: 700
 }
 
 .ic.on {
@@ -642,4 +715,23 @@ button {
     font-weight: 600;
     text-decoration: underline;
     text-underline-offset: 2px;
+}
+
+.qr-card {
+    max-width: 390px;
+}
+
+.qr-box {
+    display: grid;
+    place-items: center;
+    background: #fff;
+    padding: 12px;
+    border-radius: 14px;
+    margin: 4px auto;
+}
+
+.qr-box svg {
+    display: block;
+    width: 210px;
+    height: 210px;
 }

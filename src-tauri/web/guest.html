@@ -4,8 +4,11 @@
 <meta name="theme-color" content="#000000"><title>ClipRoom</title>
 <style>
 :root{--bg:#000;--panel:#09090b;--line:#27272a;--tx:#fafafa;--mut:#a1a1aa;--em:#10b981;--am:#f59e0b;--rd:#ef4444;color-scheme:dark}
-*{box-sizing:border-box}html,body{height:100%;margin:0;background:var(--bg);color:var(--tx);font:16px/1.4 system-ui,'Segoe UI',Roboto,sans-serif}
-button,input{font:inherit;color:inherit}button{cursor:pointer}
+*{box-sizing:border-box;-webkit-tap-highlight-color:transparent}html,body{height:100%;margin:0;background:var(--bg);color:var(--tx);font:16px/1.4 system-ui,'Segoe UI',Roboto,sans-serif}
+button,input{font:inherit;color:inherit;outline:none}button{cursor:pointer;user-select:none;transition:border-color .15s,box-shadow .15s,opacity .15s}button:active{opacity:.75}button:focus-visible,input:focus-visible{outline:2px solid var(--em);outline-offset:2px}
+@media(hover:hover){.ic:hover,.chip:hover{border-color:var(--em);color:var(--em)}.btn:hover:not(:disabled){box-shadow:0 0 0 1.5px #fff;filter:brightness(1.06)}}
+.del{margin-left:8px;background:none;border:0;color:rgba(255,255,255,.55);font-size:11px;padding:0 4px}.del:hover{color:#fca5a5}
+#toast.act{pointer-events:auto}#toast button{margin-left:10px;background:#00130c;color:var(--em);border:0;border-radius:99px;padding:2px 10px;font-size:12px;font-weight:700}
 .hide{display:none!important}.mut{color:var(--mut);font-size:13px}.mono{font-family:ui-monospace,Consolas,monospace}
 #lobby{min-height:100%;display:flex;flex-direction:column;justify-content:center;align-items:center;padding:24px;gap:10px}
 #lobby h1{margin:0;font-size:44px;letter-spacing:-.03em}
@@ -43,7 +46,7 @@ button,input{font:inherit;color:inherit}button{cursor:pointer}
  </div></div>
 <div id="room" class="hide">
  <div id="banner" class="hide">Disconnected. Tap to rejoin</div>
- <div class="head"><span class="dot" id="dot"></span><b>Room <span class="mono" id="rc"></span></b><span id="mysig" class="bd High" style="display:none"></span><button class="ic" style="width:auto;padding:0 12px;font-size:14px;height:36px" id="leave">Leave</button></div>
+ <div class="head"><span class="dot" id="dot"></span><b>Room <span class="mono" id="rc"></span></b><span id="mysig" class="bd High" style="display:none"></span><button class="ic" style="width:auto;padding:0 10px;font-size:13px;height:36px" id="hist" title="Load room history">History</button><button class="ic" style="width:auto;padding:0 12px;font-size:14px;height:36px" id="leave">Leave</button></div>
  <div class="peers" id="peers"></div>
  <div id="stream"></div>
  <div class="comp"><div class="tgt" id="tgt"></div>
@@ -61,10 +64,10 @@ const hex=u=>Array.from(u,x=>x.toString(16).padStart(2,'0')).join(''),sleep=ms=>
 const rid=n=>hex(crypto.getRandomValues(new Uint8Array(n)));
 const fmt=n=>n>1e9?(n/1e9).toFixed(2)+' GB':n>1e6?(n/1e6).toFixed(1)+' MB':n>1e3?(n/1e3).toFixed(0)+' KB':n+' B';
 const clock=()=>new Date().toLocaleTimeString([],{hour:'2-digit',minute:'2-digit'});
-let ws=null,me='',name='',pin='',target='ALL',peers=[],inc=new Map(),els=new Map(),queue=Promise.resolve(),joined=false,shownErr=false,wakeLock=null;
+let ws=null,me='',name='',pin='',target='ALL',peers=[],inc=new Map(),els=new Map(),seen=new Set(),queue=Promise.resolve(),joined=false,shownErr=false,wakeLock=null;
 async function lockScreen(){try{if(navigator.wakeLock&&!wakeLock)wakeLock=await navigator.wakeLock.request('screen')}catch(e){}}
 function unlockScreen(){try{if(wakeLock){wakeLock.release();wakeLock=null}}catch(e){}}
-function toast(t){const e=$('#toast');e.textContent=t;e.classList.add('on');clearTimeout(toast.h);toast.h=setTimeout(()=>e.classList.remove('on'),1400)}
+function toast(t,undoFn){const e=$('#toast');e.textContent=t;e.classList.toggle('act',!!undoFn);if(undoFn){const b=document.createElement('button');b.textContent='Undo';b.onclick=()=>{e.classList.remove('on','act');undoFn()};e.appendChild(b)}e.classList.add('on');clearTimeout(toast.h);toast.h=setTimeout(()=>e.classList.remove('on','act'),undoFn?5000:1400)}
 function copy(t){
   const fb=()=>{const a=document.createElement('textarea');a.value=t;a.style.cssText='position:fixed;opacity:0';document.body.appendChild(a);a.select();let ok=false;try{ok=document.execCommand('copy')}catch(e){}a.remove();toast(ok?'Copied':'Copy failed')};
   if(navigator.clipboard&&window.isSecureContext)navigator.clipboard.writeText(t).then(()=>toast('Copied'),fb);else fb();
@@ -72,9 +75,11 @@ function copy(t){
 function readSlice(b){return b.arrayBuffer?b.arrayBuffer():new Promise((res,rej)=>{const r=new FileReader();r.onload=()=>res(r.result);r.onerror=()=>rej(r.error);r.readAsArrayBuffer(b)})}
 function nameOf(id){return id==='ALL'?'Everyone':(peers.find(p=>p.id===id)||{name:'peer'}).name}
 function add(o){
-  const d=document.createElement('div');d.className='b'+(o.sys?' sys':'')+(o.me?' me':'');
+  const d=document.createElement('div');d.className='b'+(o.sys?' sys':'')+(o.me?' me':'');if(o.key)d.dataset.mid=o.key;
   if(o.sys){d.textContent=o.text}else{
-    const w=document.createElement('div');w.className='who';w.textContent=(o.me?'You → '+nameOf(o.to):o.from+' → '+(o.to==='ALL'?'Everyone':'You'))+' · '+clock();d.appendChild(w);
+    const w=document.createElement('div');w.className='who';w.textContent=(o.me?'You → '+nameOf(o.to):o.from+' → '+(o.to==='ALL'?'Everyone':'You'))+' · '+clock();
+    if(o.me&&o.key){const del=document.createElement('button');del.className='del';del.textContent='Delete';del.onclick=ev=>{ev.stopPropagation();if(ws&&ws.readyState===1)ws.send(JSON.stringify({type:'DELETE_MSG',msgId:o.key}));d.remove();seen.delete(o.key);if(o.text){const txt=o.text,tg=o.to||'ALL';toast('Deleted',()=>{if(ws&&ws.readyState===1){const mid=rid(16);seen.add(mid);ws.send(JSON.stringify({type:'CLIPBOARD_MSG',msgId:mid,senderId:me,senderName:name,targetId:tg,text:txt,isSecret:false,timestamp:Date.now()}));add({key:mid,me:1,to:tg,text:txt})}})}else toast('Deleted')};w.appendChild(del)}
+    d.appendChild(w);
     if(o.file){const n=document.createElement('b');n.textContent=o.file.name;const bar=document.createElement('div');bar.className='bar';const i=document.createElement('i');bar.appendChild(i);
       const meta=document.createElement('div');meta.className='mut';meta.textContent=fmt(o.file.size)+' · 0%';d.append(n,bar,meta);els.set(o.key,{i,meta,size:o.file.size,d})}
     else{const t=document.createElement('div');t.textContent=o.text;d.appendChild(t);d.onclick=()=>copy(o.text)}
@@ -110,8 +115,30 @@ function connect(){
 function onMsg(m){
   if(m.type==='PEER_LIST'){const self=m.peers.find(p=>p.id===me);if(self){const ms=$('#mysig');ms.style.display='';ms.className='bd '+self.signal;ms.textContent='You: '+self.pingMs+'ms '+self.signal}peers=m.peers.filter(p=>p.id!==me);if(target!=='ALL'&&!peers.some(p=>p.id===target))target='ALL';drawPeers()}
   else if(m.type==='PING'){if(ws&&ws.readyState===1)ws.send(JSON.stringify({type:'PONG',sentAtEpochMs:m.sentAtEpochMs}))}
-  else if(m.type==='CLIPBOARD_MSG'){add({from:m.senderName,to:m.targetId==='ALL'?'ALL':'ME',text:m.text!=null?m.text:'[Encrypted message: ask the PC owner to retry]'})}
+  else if(m.type==='CLIPBOARD_MSG'){if(m.msgId)seen.add(m.msgId);add({key:m.msgId,from:m.senderName,to:m.targetId==='ALL'?'ALL':'ME',text:m.text!=null?m.text:'[Encrypted message: ask the PC owner to retry]'})}
+  else if(m.type==='ROOM_CLEARED'){inc.clear();els.clear();seen.clear();$('#stream').innerHTML='';add({sys:1,text:(m.by||'Host')+' cleared room messages.'})}
+  else if(m.type==='MSG_DELETED'){seen.delete(m.msgId);const el=document.querySelector('[data-mid="'+CSS.escape(m.msgId)+'"]');if(el)el.remove()}
+  else if(m.type==='ROOM_CLOSED'){joined=false;unlockScreen();try{if(ws){ws.onclose=null;ws.close()}}catch(e){}ws=null;inc.clear();els.clear();seen.clear();$('#stream').innerHTML='';$('#banner').classList.add('hide');$('#room').classList.add('hide');$('#lobby').classList.remove('hide');$('#go').disabled=false;$('#err').textContent=m.reason||'Room was closed by the host.'}
+  else if(m.type==='HISTORY'){
+    let added=0;
+    for(const it of (m.items||[])){
+      const k=it.msgId||it.fileId;
+      if(k&&seen.has(k))continue;
+      if(k)seen.add(k);
+      if(it.type==='CLIPBOARD_MSG'){
+        const isMe=it.senderName===name;
+        add({key:it.msgId,me:isMe?1:0,from:it.senderName,to:'ALL',text:it.text!=null?it.text:'[Encrypted desktop message]'});
+        added++;
+      }else if(it.type==='HISTORY_FILE'){
+        add({sys:1,text:'📎 '+(it.senderName||'Peer')+' shared '+(it.fileName||'file')+' ('+fmt(it.fileSize||0)+') earlier'});
+        added++;
+      }
+    }
+    if(added>0)toast('Loaded '+added+' past item'+(added===1?'':'s'));
+    else if(m.manual)toast('History is up to date');
+  }
   else if(m.type==='FILE_OFFER'){
+    if(m.fileId)seen.add(m.fileId);
     inc.set(m.fileId,{name:m.fileName,size:m.fileSize,got:0,from:m.senderId,expect:m.sha256||'',h:new Sha256(),pend:[],pb:0,blob:new Blob([]),pct:0,full:false,local:''});
     add({key:m.fileId,from:m.senderName,to:m.targetId==='ALL'?'ALL':'ME',file:{name:m.fileName,size:m.fileSize}});
   }
@@ -139,12 +166,13 @@ function verify(id,f){
 }
 function sendText(){
   const i=$('#msg'),t=i.value.trim();if(!t||!ws||ws.readyState!==1)return;
-  ws.send(JSON.stringify({type:'CLIPBOARD_MSG',msgId:rid(16),senderId:me,senderName:name,targetId:target,text:t,isSecret:false,timestamp:Date.now()}));
-  add({me:1,to:target,text:t});i.value='';
+  const mid=rid(16);seen.add(mid);
+  ws.send(JSON.stringify({type:'CLIPBOARD_MSG',msgId:mid,senderId:me,senderName:name,targetId:target,text:t,isSecret:false,timestamp:Date.now()}));
+  add({key:mid,me:1,to:target,text:t});i.value='';
 }
 async function sendFile(file){
   if(!ws||ws.readyState!==1){toast('Not connected');return}
-  const idb=crypto.getRandomValues(new Uint8Array(16)),fid=hex(idb),tg=target;
+  const idb=crypto.getRandomValues(new Uint8Array(16)),fid=hex(idb),tg=target;seen.add(fid);
   ws.send(JSON.stringify({type:'FILE_OFFER',fileId:fid,targetId:tg,fileName:file.name,fileSize:file.size,sha256:''}));
   add({key:fid,me:1,to:tg,file:{name:file.name,size:file.size}});
   const h=new Sha256();let sent=0,last=-1;
@@ -175,10 +203,12 @@ $('#go').onclick=()=>{
 };
 $('#pin').onkeydown=e=>{if(e.key==='Enter')$('#go').click()};
 $('#banner').onclick=()=>{$('#banner').classList.add('hide');connect()};
+$('#hist').onclick=()=>{if(ws&&ws.readyState===1)ws.send(JSON.stringify({type:'GET_HISTORY'}));else toast('Not connected')};
 $('#leave').onclick=()=>{try{ws.onclose=null;ws.close()}catch(e){}location.reload()};
 $('#send').onclick=sendText;$('#msg').onkeydown=e=>{if(e.key==='Enter')sendText()};
 $('#att').onclick=()=>$('#fp').click();
 $('#fp').onchange=e=>{for(const f of e.target.files)queue=queue.then(()=>sendFile(f)).catch(()=>{});e.target.value=''};
 try{$('#nm').value=localStorage.getItem('cr_name')||''}catch(e){}
+try{const qp=new URLSearchParams(location.search).get('pin');if(qp&&/^\d{6}$/.test(qp)){$('#pin').value=qp}}catch(e){}
 })();
 </script></body></html>

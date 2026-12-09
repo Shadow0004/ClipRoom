@@ -22,7 +22,7 @@ Stop messaging yourself on WhatsApp, emailing yourself 2-line code snippets, or 
   * **Screenshot Paste (`Ctrl+V`):** Paste screenshots straight from your clipboard with inline image previews.
   * **Auto-Sync Clipboard:** Toggle it on (with an active privacy banner) to sync clipboard text automatically across devices.
 * **🔒 Secret Mode (30s Self-Destruct):** Sharing a password or API key? Hit the lock icon—recipients' clipboards automatically wipe themselves 30 seconds after copying (only if the secret is still on the clipboard).
-* **📦 Offline Chunked File Sharing (Up to 500 MB):** Drag and drop files straight into the room. Transfers stream in 64 KB binary chunks with live progress bars, route-hijack protection, mid-transfer abort detection, and **SHA-256 verification**.
+* **📦 Offline Streaming File Sharing (Disk-Backed):** Drag and drop files straight into the room. Transfers stream in 64 KB binary chunks with live progress bars, route-hijack protection, mid-transfer abort detection, and **SHA-256 verification**.
 * **📶 Live Signal Badges:** Real-time `High`, `Mid`, and `Low` connection indicators powered by 2-second latency/jitter heartbeats and BLE RSSI.
 * **🎭 Randomized Taglines:** A fresh, mildly chaotic one-liner greets you every time you open the app (click it to shuffle).
 
@@ -60,7 +60,7 @@ Stop messaging yourself on WhatsApp, emailing yourself 2-line code snippets, or 
 ### Step 3: Share text, screenshots, secrets, and files
 * **Send text/code:** Type or paste into the bottom box and press `Enter`. Click any received bubble to copy it.
 * **Send a screenshot:** Take a screenshot (`Win+Shift+S`), click the message box, and press `Ctrl+V` — it uploads with an inline image preview.
-* **Send files (up to 500 MB):** Drag and drop any file into the window or click **`＋`**. Recipients see a live progress bar, SHA-256 verification, and a **Save file** link.
+* **Send files of any size:** Drag and drop any file into the window or click **`＋`**. Recipients see a live progress bar, SHA-256 verification, and a **Save file** link.
 * **Direct Messages:** Click any peer in the left sidebar to send privately to only them; click **Everyone** to broadcast again.
 * **Secret Mode (`🔒`):** Toggle the lock icon before sending passwords or keys so recipients' clipboards auto-wipe 30 seconds after copying.
 

@@ -1,7 +1,7 @@
 // Disk-backed buffers for incoming files. OPFS (WebView2/Chromium) keeps bytes on disk so the
 // largest receivable file is limited by free disk space, not RAM. Writes are batched into 2 MB
-// blocks to avoid per-64KB IPC flush overhead (~32x faster on Windows WebView2).
-export type Sink = { write(u: Uint8Array): void; finish(): Promise<Blob>; abort(): Promise<void> };
+// blocks and awaited on flush for real disk-write backpressure (~32x faster on Windows WebView2).
+export type Sink = { write(u: Uint8Array): Promise<void>; finish(): Promise<Blob>; abort(): Promise<void> };
 const DIR = 'cliproom-incoming';
 const WRITE_BATCH = 2 * 1024 * 1024; // 2 MB batched OPFS flushes
 
@@ -35,29 +35,32 @@ export async function openSink(id: string): Promise<Sink> {
     const d = await dir();
     const fh = await d.getFileHandle(id, { create: true });
     const w = await fh.createWritable();
-    let chain: Promise<void> = Promise.resolve();
     let failed: unknown = null;
     let buf: Uint8Array[] = [];
     let bufLen = 0;
 
-    const flush = () => {
+    const flush = async () => {
       if (bufLen === 0) return;
       const merged = concatChunks(buf, bufLen);
       buf = [];
       bufLen = 0;
-      chain = chain.then(() => w.write(merged)).catch((e: unknown) => { failed = e; });
+      try {
+        await w.write(merged);
+      } catch (e: unknown) {
+        failed = e;
+        throw e;
+      }
     };
 
     return {
-      write(u) {
-        // Copy subarray so underlying WebSocket ArrayBuffer can be GC'd immediately
+      async write(u) {
+        if (failed) throw failed;
         buf.push(u.slice());
         bufLen += u.length;
-        if (bufLen >= WRITE_BATCH) flush();
+        if (bufLen >= WRITE_BATCH) await flush();
       },
       async finish() {
-        flush();
-        await chain;
+        await flush();
         if (failed) throw failed;
         await w.close();
         return (await fh.getFile()) as Blob;
@@ -65,7 +68,7 @@ export async function openSink(id: string): Promise<Sink> {
       async abort() {
         buf = [];
         bufLen = 0;
-        try { await chain; await w.abort(); } catch { /* ignore */ }
+        try { await w.abort(); } catch { /* ignore */ }
         try { await d.removeEntry(id); } catch { /* ignore */ }
       },
     };
@@ -74,7 +77,7 @@ export async function openSink(id: string): Promise<Sink> {
     let pend: Uint8Array[] = [];
     let pb = 0;
     return {
-      write(u) {
+      async write(u) {
         pend.push(u.slice());
         pb += u.length;
         if (pb >= 8 << 20) { blob = new Blob([blob, ...pend] as BlobPart[]); pend = []; pb = 0; }

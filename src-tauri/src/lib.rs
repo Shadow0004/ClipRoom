@@ -215,7 +215,7 @@ async fn create_room(
     close_active_async(&state).await;
 
     let room_id = softap::generate_room_id();
-    let pin = format!("{:06}", rand::random::<u32>() % 1_000_000);
+    let pin = softap::generate_pin();
     let listener = TcpListener::bind("0.0.0.0:8765")
         .await
         .map_err(|e| format!("Cannot bind port 8765: {e}"))?;

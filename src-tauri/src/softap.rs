@@ -29,8 +29,16 @@ pub fn is_valid_hex4(s: &str) -> bool {
     s.len() == 4 && s.chars().all(|c| c.is_ascii_hexdigit())
 }
 
+const PIN_ALPHABET: &[u8] = b"23456789ABCDEFGHJKLMNPQRSTUVWXYZ";
+
+pub fn generate_pin() -> String {
+    (0..6)
+        .map(|_| PIN_ALPHABET[(rand::random::<u8>() as usize) % PIN_ALPHABET.len()] as char)
+        .collect()
+}
+
 pub fn is_valid_pin(s: &str) -> bool {
-    s.len() == 6 && s.chars().all(|c| c.is_ascii_digit())
+    s.len() == 6 && s.chars().all(|c| c.is_ascii_alphanumeric())
 }
 
 pub fn dynamic_ssid(room_id: &str, nonce: &str) -> String {
@@ -47,8 +55,9 @@ pub fn dynamic_ssid(room_id: &str, nonce: &str) -> String {
 /// and rotating burst nonce. Sniffing BLE/Wi-Fi only reveals room_id + nonce, never PIN.
 pub fn dynamic_passphrase(room_id: &str, pin: &str, nonce: &str) -> String {
     let rid = room_id.to_ascii_uppercase();
+    let p = pin.to_ascii_uppercase();
     let n = nonce.to_ascii_uppercase();
-    Sha256::digest(format!("cliproom:v2:{rid}:{pin}:{n}"))
+    Sha256::digest(format!("cliproom:v2:{rid}:{p}:{n}"))
         .iter()
         .take(8)
         .map(|b| format!("{b:02x}"))
@@ -285,7 +294,7 @@ pub fn join_burst_wifi(
     prev_session: Option<&GuestWifiSession>,
 ) -> Result<(String, GuestWifiSession), String> {
     if !is_valid_pin(pin) {
-        return Err("PIN must be 6 digits".into());
+        return Err("Room code must be 6 letters/numbers".into());
     }
     let clean_rid = room_id.trim().to_ascii_uppercase();
     if !clean_rid.is_empty() && !is_valid_hex4(&clean_rid) {

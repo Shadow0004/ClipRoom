@@ -40,7 +40,7 @@ button,input{font:inherit;color:inherit;outline:none}button{cursor:pointer;user-
 <div id="lobby"><h1>ClipRoom</h1><div class="mut">Join from your phone browser. Nothing to install.</div>
  <div class="card">
   <input class="t" id="nm" placeholder="Your name" maxlength="16" autocomplete="nickname">
-  <input class="t mono" id="pin" placeholder="6-digit PIN" inputmode="numeric" maxlength="6" autocomplete="off">
+  <input class="t mono" id="pin" placeholder="6-char Room Code" maxlength="6" autocomplete="off" style="text-transform:uppercase">
   <button class="btn" id="go">Join room</button><div class="err" id="err"></div>
   <div class="mut">Keep this screen open while transferring. In a browser, tap a message to copy it; auto-sync is only available in the desktop app.</div>
  </div></div>
@@ -196,8 +196,8 @@ async function sendFile(file){
   const e=els.get(fid);e.i.style.width='100%';e.meta.textContent=fmt(file.size)+' · sent ✓';
 }
 $('#go').onclick=()=>{
-  name=$('#nm').value.trim()||'Phone';pin=$('#pin').value.replace(/\D/g,'');
-  if(pin.length!==6){showErr('Enter the 6-digit PIN');return}
+  name=$('#nm').value.trim()||'Phone';pin=$('#pin').value.replace(/[^a-zA-Z0-9]/g,'').toUpperCase();
+  if(pin.length!==6){showErr('Enter the 6-char Room Code');return}
   try{localStorage.setItem('cr_name',name)}catch(e){}
   $('#err').textContent='';$('#go').disabled=true;connect();
 };
@@ -209,6 +209,6 @@ $('#send').onclick=sendText;$('#msg').onkeydown=e=>{if(e.key==='Enter')sendText(
 $('#att').onclick=()=>$('#fp').click();
 $('#fp').onchange=e=>{for(const f of e.target.files)queue=queue.then(()=>sendFile(f)).catch(()=>{});e.target.value=''};
 try{$('#nm').value=localStorage.getItem('cr_name')||''}catch(e){}
-try{const qp=new URLSearchParams(location.search).get('pin');if(qp&&/^\d{6}$/.test(qp)){$('#pin').value=qp}}catch(e){}
+try{const qp=new URLSearchParams(location.search).get('pin');if(qp&&/^[a-zA-Z0-9]{6}$/.test(qp)){$('#pin').value=qp.toUpperCase()}}catch(e){}
 })();
 </script></body></html>

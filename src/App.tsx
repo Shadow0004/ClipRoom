@@ -92,10 +92,11 @@ const fromB64 = (b64: string) => {
 async function deriveRoomKey(pin: string): Promise<CryptoKey | null> {
   if (!crypto?.subtle?.importKey || !crypto?.subtle?.deriveKey) return null;
   try {
+    const norm = pin.toUpperCase();
     const enc = new TextEncoder();
-    const base = await crypto.subtle.importKey('raw', enc.encode(`cliproom:e2ee:${pin}`), 'PBKDF2', false, ['deriveKey']);
+    const base = await crypto.subtle.importKey('raw', enc.encode(`cliproom:e2ee:${norm}`), 'PBKDF2', false, ['deriveKey']);
     return await crypto.subtle.deriveKey(
-      { name: 'PBKDF2', salt: enc.encode('cliproom-salt-v1'), iterations: 100_000, hash: 'SHA-256' },
+      { name: 'PBKDF2', salt: enc.encode(`cliproom-salt-v2:${norm}`), iterations: 100_000, hash: 'SHA-256' },
       base,
       { name: 'AES-GCM', length: 256 },
       false,
@@ -148,7 +149,7 @@ function pickTagline(exclude?: string): string {
   return next;
 }
 
-const APP_VERSION = "0.5.0";
+const APP_VERSION = "0.5.1";
 const DEV_NAME = "Arijeet";
 
 const SANSKRIT_JOKES = [
@@ -218,6 +219,7 @@ export default function App() {
   const [draft, setDraft] = useState('');
   const [toast, setToast] = useState('');
   const [confirmClear, setConfirmClear] = useState(false);
+  const [confirmClose, setConfirmClose] = useState(false);
   const [undoItem, setUndoItem] = useState<{ text: string; secret: boolean; to: string } | null>(null);
   const [drop, setDrop] = useState(false);
   const [connState, setConnState] = useState<ConnState>('connected');
@@ -237,6 +239,7 @@ export default function App() {
   const blobUrls = useRef<string[]>([]);
   const fileBlobs = useRef(new Map<string, Blob>());
   const seenMsgIds = useRef<Set<string>>(new Set());
+  const abortedFiles = useRef<Set<string>>(new Set());
   const frameQ = useRef<Promise<void>>(Promise.resolve());
   const hasWebPeer = useRef(false);
   useEffect(() => {
@@ -574,11 +577,13 @@ export default function App() {
         patch(m.fileId, { ok: false, err: `${m.senderName || 'Recipient'}: SHA-256 mismatch` });
       }
     } else if (m.type === 'FILE_ABORT') {
+      if (m.fileId) abortedFiles.current.add(m.fileId);
       inc.current.get(m.fileId)?.sink.abort();
       inc.current.delete(m.fileId);
       patch(m.fileId, { ok: false, err: m.reason || 'Transfer interrupted' });
     } else if (m.type === 'FILE_REJECT') {
-      patch(m.fileId, { ok: false, err: m.reason || 'Rejected by hub' });
+      if (m.fileId && m.allRejected !== false) abortedFiles.current.add(m.fileId);
+      patch(m.fileId, { ok: false, err: m.reason || 'Rejected by recipient' });
     }
   }
 
@@ -860,6 +865,9 @@ export default function App() {
     inc.current.clear();
     fileBlobs.current.clear();
     seenMsgIds.current.clear();
+    abortedFiles.current.clear();
+    setConfirmClose(false);
+    setConfirmClear(false);
     revokeAllBlobs();
     setMePeer(null);
     void purgeStore();
@@ -1020,6 +1028,10 @@ export default function App() {
       const big = new Uint8Array(await f.slice(o, o + READ_CHUNK).arrayBuffer());
       hasher.update(big);
       for (let p = 0; p < big.length; p += CHUNK) {
+        if (abortedFiles.current.has(fid)) {
+          abortedFiles.current.delete(fid);
+          return;
+        }
         if (s.readyState !== WebSocket.OPEN) {
           patch(fid, { ok: false, err: 'Disconnected mid-transfer' });
           return;
@@ -1307,11 +1319,11 @@ export default function App() {
               )}
               <input
                 className="t mono"
-                inputMode="numeric"
                 maxLength={6}
-                placeholder="Secret 6-digit PIN (from host)"
+                placeholder="6-char Room Code (from host)"
+                style={{ textTransform: 'uppercase' }}
                 value={pinIn}
-                onChange={(e) => setPinIn(e.target.value.replace(/\D/g, ''))}
+                onChange={(e) => setPinIn(e.target.value.replace(/[^a-zA-Z0-9]/g, '').toUpperCase())}
               />
               <input
                 className="t mono"
@@ -1414,7 +1426,7 @@ export default function App() {
     <div className="room">
       <aside className="side">
         <div className="top">
-          <div className="fmeta">Secret Room PIN</div>
+          <div className="fmeta">Secret Room Code</div>
           <div className="code mono">{pin}</div>
           {isHost && radio && (
             <div className="eco-box">
@@ -1616,7 +1628,7 @@ export default function App() {
           <button className="btn ghost" title="Clear local messages" onClick={clearStream}>
             Clear
           </button>
-          <button className="btn ghost" onClick={leave}>
+          <button className="btn ghost" onClick={() => (isHost ? setConfirmClose(true) : void leave())}>
             {isHost ? 'Close room' : 'Leave room'}
           </button>
         </div>
@@ -1795,6 +1807,25 @@ export default function App() {
             <div className="egg-actions">
               <button type="button" className="btn" onClick={() => setShowQr(false)}>
                 Close
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+      {confirmClose && (
+        <div className="egg-page" onClick={() => setConfirmClose(false)}>
+          <div className="egg-card" onClick={(e) => e.stopPropagation()}>
+            <div className="egg-tag">CONFIRM CLOSE</div>
+            <div className="egg-text" style={{ fontSize: 20 }}>Close this room?</div>
+            <div className="fmeta">
+              All connected devices will be disconnected immediately and room history will be cleared.
+            </div>
+            <div className="egg-actions">
+              <button type="button" className="btn ghost" onClick={() => setConfirmClose(false)}>
+                Cancel
+              </button>
+              <button type="button" className="btn danger" onClick={() => { setConfirmClose(false); void leave(); }}>
+                Close room
               </button>
             </div>
           </div>

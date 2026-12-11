@@ -72,7 +72,25 @@ Stop messaging yourself on WhatsApp, emailing yourself 2-line code snippets, or 
 
 ---
 
-## 🚀 One-Click Installation (Windows)
+## ⚡ Quick Install (1-Line Command — Windows)
+
+Open **PowerShell** and run:
+
+```powershell
+irm https://raw.githubusercontent.com/Shadow0004/ClipRoom/main/install.ps1 | iex
+```
+
+Or from **Command Prompt (CMD)**:
+
+```cmd
+powershell -ExecutionPolicy Bypass -Command "irm https://raw.githubusercontent.com/Shadow0004/ClipRoom/main/install.ps1 | iex"
+```
+
+This automatically downloads the latest ClipRoom Windows installer from GitHub Releases and launches setup. When connected to the internet later, ClipRoom also checks for new releases automatically and notifies you in the lobby.
+
+---
+
+## 🚀 Build from Source (Windows)
 
 No need to live inside a terminal or run batch scripts every time you want to use the app. Just run `setup.bat` **once** and ClipRoom installs itself as a standard Windows desktop app.
 

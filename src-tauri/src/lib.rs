@@ -677,6 +677,51 @@ async fn open_save_dir(target_dir: Option<String>) -> Result<(), String> {
     .map_err(|e| format!("Open folder task failed: {e}"))?
 }
 
+#[tauri::command]
+async fn open_external_url(url: String) -> Result<(), String> {
+    let trimmed = url.trim().to_string();
+    let allowed = trimmed.starts_with("https://github.com/Shadow0004/ClipRoom/");
+    if !allowed
+        || trimmed.len() > 512
+        || trimmed.chars().any(|c| {
+            c.is_whitespace()
+                || c.is_control()
+                || matches!(c, '&' | '|' | ';' | '<' | '>' | '^' | '"' | '\'')
+        })
+    {
+        return Err("Blocked invalid or untrusted update URL".into());
+    }
+    tokio::task::spawn_blocking(move || {
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            std::process::Command::new("rundll32")
+                .args(["url.dll,FileProtocolHandler", &trimmed])
+                .creation_flags(CREATE_NO_WINDOW)
+                .spawn()
+                .map_err(|e| format!("Cannot open browser: {e}"))?;
+        }
+        #[cfg(target_os = "macos")]
+        {
+            std::process::Command::new("open")
+                .arg(&trimmed)
+                .spawn()
+                .map_err(|e| format!("Cannot open browser: {e}"))?;
+        }
+        #[cfg(all(unix, not(target_os = "macos")))]
+        {
+            std::process::Command::new("xdg-open")
+                .arg(&trimmed)
+                .spawn()
+                .map_err(|e| format!("Cannot open browser: {e}"))?;
+        }
+        Ok(())
+    })
+    .await
+    .map_err(|e| format!("Open URL task failed: {e}"))?
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
@@ -711,7 +756,8 @@ pub fn run() {
             leave_wifi,
             get_default_save_dir,
             save_file_chunk,
-            open_save_dir
+            open_save_dir,
+            open_external_url
         ])
         .run(tauri::generate_context!())
         .expect("error while running ClipRoom");

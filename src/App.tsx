@@ -149,7 +149,34 @@ function pickTagline(exclude?: string): string {
   return next;
 }
 
-const APP_VERSION = "0.5.1";
+const APP_VERSION = "0.5.3";
+const GITHUB_REPO = "Shadow0004/ClipRoom";
+const UPDATE_API_URL = `https://api.github.com/repos/${GITHUB_REPO}/releases/latest`;
+const RELEASES_PAGE_URL = `https://github.com/${GITHUB_REPO}/releases/latest`;
+
+type UpdateInfo = {
+  version: string;
+  title: string;
+  downloadUrl: string;
+  releaseUrl: string;
+};
+
+function parseSemver(raw: string): [number, number, number] | null {
+  const cleaned = raw.trim().replace(/^[vV]/, '').split('-')[0];
+  const parts = cleaned.split('.').map((p) => Number.parseInt(p, 10));
+  if (parts.length < 2 || parts.some((n) => !Number.isFinite(n) || n < 0)) return null;
+  return [parts[0] ?? 0, parts[1] ?? 0, parts[2] ?? 0];
+}
+
+function isNewerVersion(latest: string, current: string): boolean {
+  const a = parseSemver(latest);
+  const b = parseSemver(current);
+  if (!a || !b) return false;
+  for (let i = 0; i < 3; i++) {
+    if (a[i] !== b[i]) return a[i] > b[i];
+  }
+  return false;
+}
 const DEV_NAME = "Arijeet";
 
 const SANSKRIT_JOKES = [
@@ -210,6 +237,11 @@ export default function App() {
   const [peers, setPeers] = useState<Peer[]>([]);
   const [mePeer, setMePeer] = useState<Peer | null>(null);
   const [showSettings, setShowSettings] = useState(false);
+  const [updateInfo, setUpdateInfo] = useState<UpdateInfo | null>(null);
+  const [updateDismissed, setUpdateDismissed] = useState(false);
+  const [checkingUpdate, setCheckingUpdate] = useState(false);
+  const [updateStatus, setUpdateStatus] = useState('');
+  const updateCheckedOk = useRef(false);
   const [saveDir, setSaveDir] = useState(() => localStorage.getItem('cliproom_save_dir') ?? '');
   const [defaultSaveDir, setDefaultSaveDir] = useState('');
   const [msgs, setMsgs] = useState<Msg[]>([]);
@@ -1180,6 +1212,99 @@ export default function App() {
     return () => clearInterval(id);
   }, [auto, screen]);
 
+  const checkForUpdates = async (manual = false) => {
+    if (checkingUpdate) return;
+    setCheckingUpdate(true);
+    if (manual) setUpdateStatus('Checking for updates…');
+    const ac = new AbortController();
+    const timer = window.setTimeout(() => ac.abort(), 4500);
+    try {
+      const res = await fetch(UPDATE_API_URL, {
+        headers: { Accept: 'application/vnd.github+json' },
+        cache: 'no-store',
+        signal: ac.signal,
+      });
+      if (!res.ok) {
+        if (manual) {
+          setUpdateStatus(
+            res.status === 404
+              ? `No published releases yet (v${APP_VERSION})`
+              : `Could not check right now (HTTP ${res.status})`
+          );
+        }
+        return;
+      }
+      const data = (await res.json()) as {
+        tag_name?: string;
+        name?: string;
+        html_url?: string;
+        draft?: boolean;
+        prerelease?: boolean;
+        assets?: Array<{ name?: string; browser_download_url?: string }>;
+      };
+      if (data.draft || data.prerelease || !data.tag_name) {
+        if (manual) setUpdateStatus(`You're up to date (v${APP_VERSION})`);
+        return;
+      }
+      updateCheckedOk.current = true;
+      const latestVer = data.tag_name.trim().replace(/^[vV]/, '');
+      if (isNewerVersion(latestVer, APP_VERSION)) {
+        const assets = Array.isArray(data.assets) ? data.assets : [];
+        const exeAsset =
+          assets.find((a) => typeof a.name === 'string' && a.name.toLowerCase().endsWith('-setup.exe')) ??
+          assets.find((a) => typeof a.name === 'string' && a.name.toLowerCase().endsWith('.exe'));
+        const releaseUrl =
+          typeof data.html_url === 'string' && data.html_url.startsWith(`https://github.com/${GITHUB_REPO}/`)
+            ? data.html_url
+            : RELEASES_PAGE_URL;
+        const downloadUrl =
+          exeAsset?.browser_download_url &&
+          exeAsset.browser_download_url.startsWith(`https://github.com/${GITHUB_REPO}/`)
+            ? exeAsset.browser_download_url
+            : releaseUrl;
+        const rawTitle = (data.name ?? '').trim();
+        const title =
+          rawTitle && rawTitle.toLowerCase() !== `v${latestVer}`.toLowerCase() && rawTitle !== latestVer
+            ? rawTitle
+            : `ClipRoom v${latestVer} is available`;
+        setUpdateInfo({ version: latestVer, title, downloadUrl, releaseUrl });
+        if (manual || sessionStorage.getItem('cliproom_dismissed_update') !== latestVer) {
+          setUpdateDismissed(false);
+        }
+        if (manual) setUpdateStatus(`Update available: v${latestVer}`);
+      } else if (manual) {
+        setUpdateStatus(`You're on the latest version (v${APP_VERSION})`);
+      }
+    } catch {
+      if (manual) setUpdateStatus('Offline — connect to internet to check');
+    } finally {
+      window.clearTimeout(timer);
+      setCheckingUpdate(false);
+    }
+  };
+
+  const openUpdateLink = (url: string) => {
+    invoke('open_external_url', { url }).catch(() => {
+      window.open(url, '_blank', 'noopener,noreferrer');
+    });
+  };
+
+  useEffect(() => {
+    const startTimer = window.setTimeout(() => {
+      void checkForUpdates(false);
+    }, 1500);
+    const onOnline = () => {
+      if (!updateCheckedOk.current && screenR.current === 'lobby') {
+        void checkForUpdates(false);
+      }
+    };
+    window.addEventListener('online', onOnline);
+    return () => {
+      window.clearTimeout(startTimer);
+      window.removeEventListener('online', onOnline);
+    };
+  }, []);
+
   const nameOf = (id: string) => (id === 'ALL' ? 'Everyone' : peers.find((p) => p.id === id)?.name ?? 'peer');
 
   if (screen === 'lobby') {
@@ -1398,6 +1523,81 @@ export default function App() {
                   Done
                 </button>
               </div>
+              <div className="settings-divider" />
+              <h3 style={{ margin: '0 0 4px' }}>Software Updates</h3>
+              <div className="fmeta" style={{ textAlign: 'left' }}>
+                Current version: <span className="mono">v{APP_VERSION}</span> · Automatically checks when online.
+              </div>
+              {updateStatus && <div className="update-status">{updateStatus}</div>}
+              <div className="egg-actions" style={{ justifyContent: 'flex-start' }}>
+                <button
+                  type="button"
+                  className="btn ghost"
+                  disabled={checkingUpdate}
+                  onClick={() => void checkForUpdates(true)}
+                >
+                  {checkingUpdate ? 'Checking…' : 'Check for updates'}
+                </button>
+                {updateInfo && (
+                  <button
+                    type="button"
+                    className="btn"
+                    onClick={() => openUpdateLink(updateInfo.downloadUrl)}
+                  >
+                    Download v{updateInfo.version}
+                  </button>
+                )}
+              </div>
+            </div>
+          </div>
+        )}
+        {updateInfo && !updateDismissed && (
+          <div className="update-pop" role="status" aria-live="polite">
+            <div className="update-pop-head">
+              <span className="update-pop-tag mono">NEW UPDATE · v{updateInfo.version}</span>
+              <button
+                type="button"
+                className="update-pop-close"
+                aria-label="Dismiss update notification"
+                onClick={() => {
+                  sessionStorage.setItem('cliproom_dismissed_update', updateInfo.version);
+                  setUpdateDismissed(true);
+                }}
+              >
+                ×
+              </button>
+            </div>
+            <div className="update-pop-title">{updateInfo.title}</div>
+            <div className="update-pop-notes">
+              A newer ClipRoom build is ready. Update to stay in sync with everyone.
+            </div>
+            <div className="update-pop-actions">
+              <button
+                type="button"
+                className="btn"
+                onClick={() => openUpdateLink(updateInfo.downloadUrl)}
+              >
+                Download update
+              </button>
+              {updateInfo.downloadUrl !== updateInfo.releaseUrl && (
+                <button
+                  type="button"
+                  className="btn ghost"
+                  onClick={() => openUpdateLink(updateInfo.releaseUrl)}
+                >
+                  Release notes
+                </button>
+              )}
+              <button
+                type="button"
+                className="btn ghost"
+                onClick={() => {
+                  sessionStorage.setItem('cliproom_dismissed_update', updateInfo.version);
+                  setUpdateDismissed(true);
+                }}
+              >
+                Later
+              </button>
             </div>
           </div>
         )}

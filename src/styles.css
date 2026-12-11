@@ -735,3 +735,95 @@ label.fmeta input[type="checkbox"] {
     width: 210px;
     height: 210px;
 }
+
+.settings-divider {
+    height: 1px;
+    background: var(--line);
+    margin: 6px 0;
+}
+
+.update-status {
+    font-size: 13px;
+    color: var(--em);
+    text-align: left;
+}
+
+.update-pop {
+    position: fixed;
+    right: 20px;
+    bottom: 20px;
+    z-index: 40;
+    width: min(350px, calc(100vw - 32px));
+    background: var(--panel);
+    border: 1px solid rgba(16, 185, 129, .55);
+    border-radius: 16px;
+    padding: 14px 16px;
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    box-shadow: 0 16px 40px rgba(0, 0, 0, .75), 0 0 0 1px rgba(16, 185, 129, .18);
+    animation: updatePopIn .22s ease;
+}
+
+.update-pop-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+}
+
+.update-pop-tag {
+    font-size: 11px;
+    font-weight: 700;
+    letter-spacing: .06em;
+    color: var(--em);
+}
+
+.update-pop-close {
+    background: none;
+    border: 0;
+    color: var(--mut);
+    font-size: 18px;
+    line-height: 1;
+    padding: 0 4px;
+}
+
+.update-pop-close:hover {
+    color: var(--tx);
+}
+
+.update-pop-title {
+    font-size: 15px;
+    font-weight: 700;
+    color: var(--tx);
+}
+
+.update-pop-notes {
+    font-size: 12.5px;
+    color: var(--mut);
+    line-height: 1.4;
+}
+
+.update-pop-actions {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px;
+    margin-top: 2px;
+}
+
+.update-pop-actions .btn {
+    padding: 7px 12px;
+    font-size: 13px;
+    border-radius: 10px;
+}
+
+@keyframes updatePopIn {
+    from {
+        opacity: 0;
+        transform: translateY(10px) scale(.98);
+    }
+    to {
+        opacity: 1;
+        transform: translateY(0) scale(1);
+    }
+}

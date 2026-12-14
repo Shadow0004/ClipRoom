@@ -58,6 +58,7 @@ type DiscoveredRoom = {
   burstActive: boolean;
   staticWifi?: boolean;
   burstNonce: string;
+  lanIp?: string | null;
 };
 type Incoming = {
   got: number; size: number; pct: number; name: string; from: string;
@@ -149,7 +150,7 @@ function pickTagline(exclude?: string): string {
   return next;
 }
 
-const APP_VERSION = "0.5.3";
+const APP_VERSION = "0.5.5";
 const GITHUB_REPO = "Shadow0004/ClipRoom";
 const UPDATE_API_URL = `https://api.github.com/repos/${GITHUB_REPO}/releases/latest`;
 const RELEASES_PAGE_URL = `https://github.com/${GITHUB_REPO}/releases/latest`;
@@ -220,9 +221,14 @@ export default function App() {
   const [pinIn, setPinIn] = useState('');
   const [nonceIn, setNonceIn] = useState('');
   const [hostIp, setHostIp] = useState('192.168.137.1');
+  const [discoveredLanIp, setDiscoveredLanIp] = useState('');
   const [skipWifi, setSkip] = useState(false);
   const [alwaysOnPref, setAlwaysOnPref] = useState(false);
   const [staticWifi, setStaticWifi] = useState(() => localStorage.getItem('cliproom_static_wifi') === '1');
+  const [customSsid, setCustomSsid] = useState(() => localStorage.getItem('cliproom_static_ssid') ?? '');
+  const [customKey, setCustomKey] = useState(() => localStorage.getItem('cliproom_static_key') ?? '');
+  const [showPasteMeta, setShowPasteMeta] = useState(false);
+  const [pasteMetaIn, setPasteMetaIn] = useState('');
   const [showQr, setShowQr] = useState(false);
   const [qrTab, setQrTab] = useState<'wifi' | 'room' | 'lan'>('wifi');
   const [qrSvg, setQrSvg] = useState('');
@@ -284,6 +290,7 @@ export default function App() {
   const reconnecting = useRef(false);
   const activeJoinParams = useRef<{ host: string; code: string; roomId: string; skipWifi: boolean } | null>(null);
   const fileIn = useRef<HTMLInputElement>(null);
+  const draftRef = useRef<HTMLTextAreaElement>(null);
   const endRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
@@ -672,7 +679,7 @@ export default function App() {
     }
   }
 
-  async function connect(host: string, code: string): Promise<void> {
+  async function connect(host: string, code: string, timeoutMs = 4500): Promise<void> {
     // Derive encryption key BEFORE opening WebSocket so early messages never arrive before key is ready
     roomKeyR.current = await deriveRoomKey(code);
     const myGen = ++connGen.current;
@@ -680,16 +687,29 @@ export default function App() {
       const s = new WebSocket(`ws://${host}:8765`);
       s.binaryType = 'arraybuffer';
       let ok = false;
+      let done = false;
+      const fail = (err: Error) => {
+        if (done) return;
+        done = true;
+        window.clearTimeout(timer);
+        rej(err);
+      };
+      const timer = window.setTimeout(() => {
+        if (!ok && !done) {
+          try { s.close(); } catch { }
+          fail(new Error(`Timed out reaching ${host}:8765`));
+        }
+      }, timeoutMs);
       s.onopen = () => {
         if (connGen.current !== myGen) {
           s.close();
-          rej(new Error('Connection cancelled'));
+          fail(new Error('Connection cancelled'));
           return;
         }
         s.send(JSON.stringify({ type: 'AUTH_JOIN', roomCode: code, peerId: '', displayName: nameR.current }));
       };
       s.onerror = () => {
-        if (!ok) rej(new Error('Cannot reach the host'));
+        if (!ok) fail(new Error(`Cannot reach host at ${host}:8765`));
       };
       s.onclose = () => {
         if (connGen.current !== myGen) return;
@@ -702,7 +722,7 @@ export default function App() {
             sys('Room socket closed.');
           }
         } else {
-          rej(new Error('Connection closed'));
+          fail(new Error(`Connection closed (${host}:8765)`));
         }
       };
       s.onmessage = (e) => {
@@ -720,6 +740,8 @@ export default function App() {
               return;
             }
             ok = true;
+            done = true;
+            window.clearTimeout(timer);
             me.current = m.peerId;
             ws.current = s;
             setConnState('connected');
@@ -727,7 +749,7 @@ export default function App() {
             return;
           }
           if (m.type === 'AUTH_FAIL') {
-            rej(new Error(m.reason));
+            fail(new Error(m.reason));
             s.close();
             return;
           }
@@ -771,14 +793,20 @@ export default function App() {
       let staticSsid: string | null = null;
       let staticKey: string | null = null;
       if (staticWifi) {
-        staticSsid = localStorage.getItem('cliproom_static_ssid');
-        staticKey = localStorage.getItem('cliproom_static_key');
-        if (!staticSsid || !staticKey || staticKey.length < 8) {
-          staticSsid = `ClipRoom-${hex(crypto.getRandomValues(new Uint8Array(2))).toUpperCase()}`;
-          staticKey = hex(crypto.getRandomValues(new Uint8Array(8)));
-          localStorage.setItem('cliproom_static_ssid', staticSsid);
-          localStorage.setItem('cliproom_static_key', staticKey);
+        const userSsid = customSsid.trim();
+        const userKey = customKey.trim();
+        if (userKey && userKey.length < 8) {
+          setErr('Custom Wi-Fi password must be at least 8 characters (WPA2 requirement).');
+          setBusy('');
+          return;
         }
+        staticSsid = userSsid || localStorage.getItem('cliproom_static_ssid') || `ClipRoom-${hex(crypto.getRandomValues(new Uint8Array(2))).toUpperCase()}`;
+        staticKey = (userKey.length >= 8 ? userKey : null) || localStorage.getItem('cliproom_static_key') || hex(crypto.getRandomValues(new Uint8Array(8)));
+        if (staticKey.length < 8) staticKey = hex(crypto.getRandomValues(new Uint8Array(8)));
+        setCustomSsid(staticSsid);
+        setCustomKey(staticKey);
+        localStorage.setItem('cliproom_static_ssid', staticSsid);
+        localStorage.setItem('cliproom_static_key', staticKey);
       }
       const tel = await invoke<RadioTelemetry>('create_room', {
         cooldownSecs: cooldown,
@@ -821,14 +849,67 @@ export default function App() {
     }
   }
 
+  function applyJoinMetadata(raw: string): boolean {
+    const text = raw.trim();
+    if (!text) return false;
+    let foundAny = false;
+    const codeM = text.match(/(?:code|pin)\s*[:=]\s*([A-Z0-9]{6})/i);
+    if (codeM) {
+      setPinIn(codeM[1].toUpperCase());
+      foundAny = true;
+    }
+    const lanM = text.match(/(?:lan|ip)\s*[:=]\s*(?:https?:\/\/)?(\d{1,3}(?:\.\d{1,3}){3})/i);
+    const hsM = text.match(/hotspot\s*[:=]\s*(?:https?:\/\/)?(\d{1,3}(?:\.\d{1,3}){3})/i);
+    const anyIp = text.match(/(\d{1,3}(?:\.\d{1,3}){3})/);
+    const chosenIp = lanM?.[1] ?? hsM?.[1] ?? anyIp?.[1];
+    if (chosenIp) {
+      setHostIp(chosenIp);
+      if (lanM?.[1]) {
+        setDiscoveredLanIp(lanM[1]);
+        setSkip(true);
+      }
+      foundAny = true;
+    }
+    const ridM = text.match(/room\s*id\s*[:=]\s*([0-9a-f]{4})/i);
+    if (ridM) {
+      setRoomIdIn(ridM[1].toUpperCase());
+      foundAny = true;
+    }
+    if (foundAny) {
+      setErr('');
+      setShowPasteMeta(false);
+      setPasteMetaIn('');
+      flash('Join info filled — click Join room');
+    } else {
+      setErr('Could not find a 6-char Room Code or IP in pasted text.');
+    }
+    return foundAny;
+  }
+
   async function joinRoom() {
     setErr('');
     stopGuestScan();
     nameR.current = name.trim() || 'Guest';
-    const cleanHost = hostIp.trim() || '192.168.137.1';
+    const rawHost = hostIp.trim() || '192.168.137.1';
+    const cleanHost = skipWifi && rawHost === '192.168.137.1' && discoveredLanIp ? discoveredLanIp : rawHost;
     const cleanRid = roomIdIn.trim().toUpperCase();
     let joinedDirectWifi = false;
     try {
+      // Smart LAN-first check: if BLE advertised the host's LAN/hotspot IP, try it first (~1.8s)
+      // so two laptops on the same Wi-Fi/mobile hotspot connect immediately without dropping Wi-Fi.
+      if (!skipWifi && discoveredLanIp && discoveredLanIp !== '192.168.137.1') {
+        setBusy(`Trying same Wi-Fi/hotspot (${discoveredLanIp})…`);
+        try {
+          await connect(discoveredLanIp, pinIn, 1800);
+          activeJoinParams.current = { host: discoveredLanIp, code: pinIn, roomId: cleanRid, skipWifi: true };
+          await enter(pinIn, false, `Connected directly over shared Wi-Fi/LAN (${discoveredLanIp}).`);
+          setBusy('');
+          return;
+        } catch (e) {
+          if (/PIN|code|attempts/i.test(String(e))) throw e;
+        }
+      }
+
       if (!skipWifi) {
         setBusy(`Connecting to Wi-Fi burst${cleanRid ? ` for room ${cleanRid}` : ''}…`);
         const joinedSsid = await invoke<string>('join_wifi', {
@@ -841,20 +922,28 @@ export default function App() {
       }
       let lastErr: unknown = new Error('Could not connect');
       for (let i = 1; i <= 8; i++) {
-        setBusy(`Handshaking with host (${i}/8)…`);
+        setBusy(`Handshaking with host (${i}/8) · ${cleanHost}…`);
         try {
-          await connect(cleanHost, pinIn);
+          await connect(cleanHost, pinIn, 3000);
           activeJoinParams.current = { host: cleanHost, code: pinIn, roomId: cleanRid, skipWifi };
           await enter(pinIn, false);
           setBusy('');
           return;
         } catch (e) {
           lastErr = e;
-          if (/PIN|attempts/.test(String(e))) break;
-          await sleep(1400);
+          if (/PIN|code|attempts/i.test(String(e))) break;
+          await sleep(1100);
         }
       }
-      throw lastErr;
+      if (/PIN|code|attempts/i.test(String(lastErr))) {
+        throw lastErr;
+      }
+      throw new Error(
+        `Could not reach host at ${cleanHost}:8765 after 8 tries. ` +
+          (skipWifi
+            ? 'Check that the Host IP matches the host sidebar, allow ClipRoom in Windows Firewall (Public & Private), or uncheck LAN mode if college Wi-Fi blocks device-to-device traffic.'
+            : 'Allow ClipRoom in Windows Firewall on the host PC, or tick LAN mode with the host LAN IP.')
+      );
     } catch (e) {
       if (joinedDirectWifi) {
         invoke('leave_wifi').catch(() => { });
@@ -998,9 +1087,10 @@ export default function App() {
   }
 
   async function send() {
-    const trimmed = draft.trim();
-    if (!trimmed) return;
-    const ok = await share(trimmed, secret);
+    if (!draft.trim()) return;
+    const payloadText = draft.replace(/^(?:\r?\n)+/, '').replace(/\s+$/, '');
+    if (!payloadText) return;
+    const ok = await share(payloadText, secret);
     if (ok) {
       setDraft('');
       setSecret(false);
@@ -1161,7 +1251,14 @@ export default function App() {
     }
   }
 
-  function handlePaste(e: React.ClipboardEvent<HTMLInputElement>) {
+  useEffect(() => {
+    const el = draftRef.current;
+    if (!el) return;
+    el.style.height = 'auto';
+    el.style.height = Math.min(el.scrollHeight, 160) + 'px';
+  }, [draft, screen]);
+
+  function handlePaste(e: React.ClipboardEvent<HTMLTextAreaElement>) {
     const items = e.clipboardData?.items;
     if (!items) return;
     for (let i = 0; i < items.length; i++) {
@@ -1398,8 +1495,32 @@ export default function App() {
                     localStorage.setItem('cliproom_static_wifi', v ? '1' : '0');
                   }}
                 />{' '}
-                Static Wi-Fi for phones (same SSID/key every session; best with QR)
+                Custom / Static Wi-Fi (reuse your own SSID & password every session)
               </label>
+              {staticWifi && (
+                <div className="custom-wifi-box">
+                  <input
+                    className="t mono"
+                    maxLength={32}
+                    placeholder="Custom Wi-Fi Name (optional, e.g. ClipRoom-Lab)"
+                    value={customSsid}
+                    onChange={(e) => {
+                      setCustomSsid(e.target.value);
+                      localStorage.setItem('cliproom_static_ssid', e.target.value);
+                    }}
+                  />
+                  <input
+                    className="t mono"
+                    maxLength={63}
+                    placeholder="Custom Wi-Fi Password (min 8 chars, optional)"
+                    value={customKey}
+                    onChange={(e) => {
+                      setCustomKey(e.target.value);
+                      localStorage.setItem('cliproom_static_key', e.target.value);
+                    }}
+                  />
+                </div>
+              )}
               <button className="btn" disabled={!!busy} onClick={hostRoom}>
                 Host offline room
               </button>
@@ -1414,22 +1535,65 @@ export default function App() {
                     onClick={() => {
                       setRoomIdIn(r.roomId);
                       setNonceIn(r.burstActive && r.burstNonce !== '0000' ? r.burstNonce : '');
-                      if (r.staticWifi) {
-                        setErr(`Room ${r.roomId} uses Static Wi-Fi — connect to its SSID manually (or scan host QR) and tick LAN mode.`);
-                      } else if (!r.burstActive) {
+                      const lan = r.lanIp ?? '';
+                      setDiscoveredLanIp(lan);
+                      if (lan && (skipWifi || r.staticWifi)) {
+                        setHostIp(lan);
+                      }
+                      if (r.staticWifi && !lan) {
+                        setErr(`Room ${r.roomId} uses Custom/Static Wi-Fi — connect to its SSID manually (or scan host QR) and tick LAN mode.`);
+                      } else if (!r.burstActive && !lan) {
                         setErr(`Room ${r.roomId} is in BLE Standby — ask host to wake Wi-Fi before joining.`);
                       } else {
                         setErr('');
                       }
                     }}
                   >
-                    <b>{r.ssid}</b> · <small>{r.source} ({r.signal})</small>
+                    <b>{r.ssid}</b> · <small>{r.source} ({r.signal}){r.lanIp ? ` · LAN ${r.lanIp}` : ''}</small>
                   </button>
                 ))}
               </div>
-              <button className="btn ghost" disabled={scanning || !!busy} onClick={scanNearbyRooms}>
-                {scanning ? 'Scanning BLE & Wi-Fi Direct…' : 'Scan BLE & Wi-Fi Direct rooms'}
-              </button>
+              <div className="join-tools">
+                <button className="btn ghost" style={{ flex: 1 }} disabled={scanning || !!busy} onClick={scanNearbyRooms}>
+                  {scanning ? 'Scanning BLE & Wi-Fi…' : 'Scan BLE & Wi-Fi rooms'}
+                </button>
+                <button
+                  type="button"
+                  className="btn ghost"
+                  title="Paste Room Code, LAN IP, or Copy Join Info from host"
+                  onClick={async () => {
+                    try {
+                      const clip = await readText();
+                      if (clip && /(?:code|pin|lan|hotspot|\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3})/i.test(clip)) {
+                        applyJoinMetadata(clip);
+                        return;
+                      }
+                    } catch { }
+                    setShowPasteMeta((v) => !v);
+                  }}
+                >
+                  Paste Info
+                </button>
+              </div>
+              {showPasteMeta && (
+                <div className="custom-wifi-box">
+                  <textarea
+                    rows={3}
+                    className="t mono"
+                    style={{ resize: 'none', fontSize: 12.5 }}
+                    placeholder="Paste host's Copy Join Info text here..."
+                    value={pasteMetaIn}
+                    onChange={(e) => setPasteMetaIn(e.target.value)}
+                  />
+                  <button
+                    type="button"
+                    className="mini-btn em"
+                    onClick={() => applyJoinMetadata(pasteMetaIn)}
+                  >
+                    Apply Join Info
+                  </button>
+                </div>
+              )}
               {!skipWifi && (
                 <input
                   className="t mono"
@@ -1457,7 +1621,19 @@ export default function App() {
                 onChange={(e) => setHostIp(e.target.value)}
               />
               <label className="fmeta">
-                <input type="checkbox" checked={skipWifi} onChange={(e) => setSkip(e.target.checked)} /> Already on host
+                <input
+                  type="checkbox"
+                  checked={skipWifi}
+                  onChange={(e) => {
+                    const checked = e.target.checked;
+                    setSkip(checked);
+                    if (checked && discoveredLanIp && hostIp === '192.168.137.1') {
+                      setHostIp(discoveredLanIp);
+                    } else if (!checked && discoveredLanIp && hostIp === discoveredLanIp) {
+                      setHostIp('192.168.137.1');
+                    }
+                  }}
+                /> Already on host
                 network (LAN / skip Wi-Fi join)
               </label>
               <button className="btn" disabled={!!busy || pinIn.length !== 6} onClick={joinRoom}>
@@ -1688,6 +1864,24 @@ export default function App() {
                   Room URL QR
                 </button>
                 <button
+                  className="mini-btn"
+                  title="Copy Room Code, LAN IP, and Wi-Fi credentials to share with friends"
+                  onClick={() => {
+                    const lines = [
+                      'ClipRoom Invite',
+                      `Code: ${pin}`,
+                      `Room ID: ${radio.roomId}`,
+                      ...(radio.lanIp ? [`LAN: ${radio.lanIp}`] : []),
+                      `Hotspot: ${radio.ip}`,
+                      ...(radio.wifiBurstActive && radio.ssid ? [`Wi-Fi: ${radio.ssid}`] : []),
+                      ...(radio.wifiBurstActive && radio.passphrase ? [`Pass: ${radio.passphrase}`] : []),
+                    ];
+                    void copySecretAware(lines.join('\n'), false);
+                  }}
+                >
+                  Copy Join Info
+                </button>
+                <button
                   className={'mini-btn' + (radio.alwaysOn ? ' em' : '')}
                   onClick={async () => {
                     const tel = await invoke<RadioTelemetry>('set_wifi_always_on', { enabled: !radio.alwaysOn });
@@ -1844,7 +2038,7 @@ export default function App() {
           {msgs.map((m) =>
             m.sys ? (
               <div key={m.key} className="b sys">
-                {m.text}
+                {m.text && <div className={m.text.includes('\n') ? 'msg-body msg-code' : 'msg-body'}>{m.text}</div>}
               </div>
             ) : (
               <div
@@ -1958,13 +2152,20 @@ export default function App() {
                 e.target.value = '';
               }}
             />
-            <input
-              className="t"
-              placeholder="Type, paste code, or Ctrl+V a screenshot"
+            <textarea
+              ref={draftRef}
+              rows={1}
+              className="t comp-ta"
+              placeholder="Type, paste code (Shift+Enter for new line), or Ctrl+V a screenshot"
               value={draft}
               onChange={(e) => setDraft(e.target.value)}
               onPaste={handlePaste}
-              onKeyDown={(e) => e.key === 'Enter' && send()}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing) {
+                  e.preventDefault();
+                  void send();
+                }
+              }}
             />
             <button
               className={'ic' + (secret ? ' on' : '')}

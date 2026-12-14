@@ -31,7 +31,8 @@ body {
 
 button,
 input,
-select {
+select,
+textarea {
     font: inherit;
     color: inherit
 }
@@ -435,7 +436,20 @@ label.fmeta input[type="checkbox"] {
     padding: 10px 14px;
     cursor: pointer;
     word-break: break-word;
-    white-space: pre-wrap
+    white-space: pre-wrap;
+    tab-size: 4
+}
+
+.msg-body {
+    white-space: pre-wrap;
+    tab-size: 4
+}
+
+.msg-code {
+    font-family: Consolas, ui-monospace, monospace;
+    font-size: 13.5px;
+    line-height: 1.5;
+    overflow-x: auto
 }
 
 .b.me {
@@ -502,6 +516,7 @@ label.fmeta input[type="checkbox"] {
 
 .row {
     display: flex;
+    align-items: flex-end;
     gap: 8px
 }
 
@@ -509,8 +524,23 @@ label.fmeta input[type="checkbox"] {
     flex: 1
 }
 
+.comp-ta {
+    resize: none;
+    overflow-y: auto;
+    min-height: 44px;
+    max-height: 160px;
+    line-height: 1.45
+}
+
+.comp .btn {
+    height: 44px;
+    flex: none
+}
+
 .ic {
     width: 46px;
+    height: 44px;
+    flex: none;
     border-radius: 12px;
     border: 1px solid var(--line);
     background: #000;
@@ -826,4 +856,20 @@ label.fmeta input[type="checkbox"] {
         opacity: 1;
         transform: translateY(0) scale(1);
     }
+}
+
+.custom-wifi-box {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    padding: 10px;
+    border: 1px dashed var(--line);
+    border-radius: 12px;
+    background: rgba(255, 255, 255, .02);
+}
+
+.join-tools {
+    display: flex;
+    gap: 8px;
+    align-items: stretch;
 }

@@ -16,6 +16,7 @@ pub struct BlePeerBeacon {
     pub static_wifi: bool,
     pub burst_epoch: u8,
     pub burst_nonce: String,
+    pub lan_ip: Option<String>,
     pub rssi: i16,
     pub signal: String,
     pub last_seen_ms: u64,
@@ -38,11 +39,19 @@ fn rssi_to_signal(rssi: i16) -> &'static str {
     }
 }
 
-/// Encodes compact 12-byte ClipRoom v2 manufacturer payload (never includes PIN):
-/// [0..2] = b"CR", [2..6] = 4 ASCII hex room_id chars, [6] = flags (bit0: burst_active),
-/// [7] = burst_epoch, [8..12] = 4 ASCII hex nonce chars (or b"0000" in standby).
-pub fn encode_beacon_payload(room_id: &str, burst_active: bool, static_wifi: bool, epoch: u8, nonce: &str) -> Vec<u8> {
-    let mut buf = Vec::with_capacity(12);
+/// Encodes compact 16-byte ClipRoom v3 manufacturer payload (never includes PIN):
+/// [0..2] = b"CR", [2..6] = 4 ASCII hex room_id chars, [6] = flags (bit0: burst_active, bit1: static_wifi),
+/// [7] = burst_epoch, [8..12] = 4 ASCII hex nonce chars (or b"0000" in standby),
+/// [12..16] = 4 raw IPv4 octets of the host's LAN/hotspot IP (or 0.0.0.0 if unavailable).
+pub fn encode_beacon_payload(
+    room_id: &str,
+    burst_active: bool,
+    static_wifi: bool,
+    epoch: u8,
+    nonce: &str,
+    lan_ip: Option<&str>,
+) -> Vec<u8> {
+    let mut buf = Vec::with_capacity(16);
     buf.extend_from_slice(b"CR");
     let rid = room_id.to_ascii_uppercase();
     let rid_bytes = rid.as_bytes();
@@ -57,6 +66,11 @@ pub fn encode_beacon_payload(room_id: &str, burst_active: bool, static_wifi: boo
     for i in 0..4 {
         buf.push(*nonce_bytes.get(i).unwrap_or(&b'0'));
     }
+    let octets = lan_ip
+        .and_then(|s| s.parse::<std::net::Ipv4Addr>().ok())
+        .map(|ip| ip.octets())
+        .unwrap_or([0, 0, 0, 0]);
+    buf.extend_from_slice(&octets);
     buf
 }
 
@@ -80,6 +94,16 @@ pub fn decode_beacon_payload(data: &[u8], addr: String, rssi: i16) -> Option<Ble
     } else {
         String::new()
     };
+    let lan_ip = if data.len() >= 16 {
+        let o = [data[12], data[13], data[14], data[15]];
+        if o != [0, 0, 0, 0] {
+            Some(format!("{}.{}.{}.{}", o[0], o[1], o[2], o[3]))
+        } else {
+            None
+        }
+    } else {
+        None
+    };
     Some(BlePeerBeacon {
         bluetooth_addr: addr,
         room_id,
@@ -87,6 +111,7 @@ pub fn decode_beacon_payload(data: &[u8], addr: String, rssi: i16) -> Option<Ble
         static_wifi,
         burst_epoch,
         burst_nonce,
+        lan_ip,
         rssi,
         signal: rssi_to_signal(rssi).to_string(),
         last_seen_ms: now_ms(),
@@ -141,7 +166,15 @@ impl BleControlRadio {
     }
 
     #[cfg(windows)]
-    pub fn start_host_beacon(&mut self, room_id: &str, burst_active: bool, static_wifi: bool, epoch: u8, nonce: &str) {
+    pub fn start_host_beacon(
+        &mut self,
+        room_id: &str,
+        burst_active: bool,
+        static_wifi: bool,
+        epoch: u8,
+        nonce: &str,
+        lan_ip: Option<&str>,
+    ) {
         use windows::Devices::Bluetooth::Advertisement::{
             BluetoothLEAdvertisement, BluetoothLEAdvertisementPublisher,
             BluetoothLEManufacturerData,
@@ -150,7 +183,7 @@ impl BleControlRadio {
 
         self.stop_publisher();
         let build = || -> windows::core::Result<BluetoothLEAdvertisementPublisher> {
-            let payload = encode_beacon_payload(room_id, burst_active, static_wifi, epoch, nonce);
+            let payload = encode_beacon_payload(room_id, burst_active, static_wifi, epoch, nonce, lan_ip);
             let writer = DataWriter::new()?;
             writer.WriteBytes(&payload)?;
             let ibuf = writer.DetachBuffer()?;
@@ -185,7 +218,15 @@ impl BleControlRadio {
     }
 
     #[cfg(not(windows))]
-    pub fn start_host_beacon(&mut self, room_id: &str, burst_active: bool, static_wifi: bool, epoch: u8, nonce: &str) {
+    pub fn start_host_beacon(
+        &mut self,
+        room_id: &str,
+        burst_active: bool,
+        static_wifi: bool,
+        epoch: u8,
+        nonce: &str,
+        _lan_ip: Option<&str>,
+    ) {
         self.available = false;
         self.status_note = if burst_active {
             format!("Room {room_id} Burst #{epoch} ({nonce}) active (LAN/OS Wi-Fi mode)")

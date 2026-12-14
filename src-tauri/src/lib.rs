@@ -161,7 +161,8 @@ fn activate_burst_inner(
             burst.passphrase = passphrase;
             burst.ap = ap;
             burst.ap_error = None;
-            ble.start_host_beacon(room_id, true, burst.static_ssid.is_some(), burst.epoch, &nonce);
+            let lan_ip = softap::detect_lan_ip();
+            ble.start_host_beacon(room_id, true, burst.static_ssid.is_some(), burst.epoch, &nonce, lan_ip.as_deref());
         }
         Err(e) => {
             // Keep burst.active = false on failure so Wake New SSID can retry cleanly
@@ -171,7 +172,8 @@ fn activate_burst_inner(
             burst.passphrase.clear();
             burst.ap = softap::SoftAp::none();
             burst.ap_error = Some(e);
-            ble.start_host_beacon(room_id, false, burst.static_ssid.is_some(), burst.epoch, "0000");
+            let lan_ip = softap::detect_lan_ip();
+            ble.start_host_beacon(room_id, false, burst.static_ssid.is_some(), burst.epoch, "0000", lan_ip.as_deref());
         }
     }
 }
@@ -186,7 +188,8 @@ fn sleep_burst_inner(room_id: &str, burst: &mut BurstState, ble: &mut ble::BleCo
     burst.nonce.clear();
     burst.ssid = "Sleeping (BLE Eco Standby)".into();
     burst.passphrase.clear();
-    ble.start_host_beacon(room_id, false, burst.static_ssid.is_some(), burst.epoch, "0000");
+    let lan_ip = softap::detect_lan_ip();
+            ble.start_host_beacon(room_id, false, burst.static_ssid.is_some(), burst.epoch, "0000", lan_ip.as_deref());
 }
 
 async fn close_active_async(state: &AppState) {
@@ -448,6 +451,7 @@ struct DiscoveredRoom {
     burst_active: bool,
     static_wifi: bool,
     burst_nonce: String,
+    lan_ip: Option<String>,
 }
 
 #[tauri::command]
@@ -482,6 +486,7 @@ async fn scan_rooms(state: tauri::State<'_, AppState>) -> Result<Vec<DiscoveredR
             burst_active: b.burst_active,
             static_wifi: b.static_wifi,
             burst_nonce: if b.static_wifi { String::new() } else { b.burst_nonce },
+            lan_ip: b.lan_ip,
         })
         .collect();
 
@@ -514,6 +519,7 @@ async fn scan_rooms(state: tauri::State<'_, AppState>) -> Result<Vec<DiscoveredR
                     burst_active: true,
                     static_wifi: false,
                     burst_nonce: nonce,
+                    lan_ip: None,
                 });
             }
         }

@@ -186,7 +186,7 @@ function pickTagline(exclude?: string): string {
   return next;
 }
 
-const APP_VERSION = "0.5.7";
+const APP_VERSION = "0.5.8";
 const GITHUB_REPO = "Shadow0004/ClipRoom";
 const UPDATE_API_URL = `https://api.github.com/repos/${GITHUB_REPO}/releases/latest`;
 const RELEASES_PAGE_URL = `https://github.com/${GITHUB_REPO}/releases/latest`;
@@ -549,7 +549,19 @@ export default function App() {
   }
 
   function enqueueFrame(d: string | ArrayBuffer) {
-    // Process frames strictly in order, so async work (decrypt, opening disk files) never reorders chunks.
+    // Fast-path heartbeats immediately so disk writes during large file transfers never inflate ping/RTT.
+    if (typeof d === 'string' && d.includes('"PING"')) {
+      try {
+        const m = JSON.parse(d) as { type?: string; sentAtEpochMs?: number };
+        if (m.type === 'PING') {
+          if (ws.current?.readyState === WebSocket.OPEN) {
+            ws.current.send(JSON.stringify({ type: 'PONG', sentAtEpochMs: m.sentAtEpochMs }));
+          }
+          return;
+        }
+      } catch { }
+    }
+    // Process data frames strictly in order, so async work (decrypt, opening disk files) never reorders chunks.
     frameQ.current = frameQ.current.then(() => onFrame(d)).catch(() => { });
   }
 
@@ -623,6 +635,7 @@ export default function App() {
       fileBlobs.current.clear();
       seenMsgIds.current.clear();
       revokeAllBlobs();
+      void purgeStore();
       setMsgs([{ key: crypto.randomUUID(), sys: true, to: 'ALL', t: clock(), text: `${m.by || 'Host'} cleared room messages.` }]);
     } else if (m.type === 'MSG_DELETED') {
       if (m.msgId) {
@@ -739,8 +752,19 @@ export default function App() {
       inc.current.delete(m.fileId);
       patch(m.fileId, { ok: false, err: m.reason || 'Transfer interrupted' });
     } else if (m.type === 'FILE_REJECT') {
-      if (m.fileId && m.allRejected !== false) abortedFiles.current.add(m.fileId);
-      patch(m.fileId, { ok: false, err: m.reason || 'Rejected by recipient' });
+      if (m.fileId && m.allRejected !== false) {
+        abortedFiles.current.add(m.fileId);
+        patch(m.fileId, { ok: false, err: m.reason || 'Rejected by recipient' });
+      } else if (m.fileId) {
+        setMsgs((prev) =>
+          prev.map((x) => {
+            if (x.key !== m.fileId || !x.file) return x;
+            const nextExp = Math.max(1, (x.file.expectedAcks ?? 1) - 1);
+            const acks = x.file.acks ?? [];
+            return { ...x, file: { ...x.file, expectedAcks: nextExp, delivered: acks.length >= nextExp } };
+          })
+        );
+      }
     }
   }
 
@@ -1130,6 +1154,7 @@ export default function App() {
     fileBlobs.current.clear();
     seenMsgIds.current.clear();
     revokeAllBlobs();
+    void purgeStore();
     if (isHostR.current && ws.current?.readyState === WebSocket.OPEN) {
       ws.current.send(JSON.stringify({ type: 'CLEAR_HISTORY' }));
     }
@@ -1809,6 +1834,18 @@ export default function App() {
           </div>
           <button type="button" className="btn" onClick={() => setShowSettings(false)}>
             Done
+          </button>
+        </div>
+
+        <div className="settings-divider" />
+        <div className="fmeta" style={{ textAlign: 'left', lineHeight: 1.5 }}>
+          <b>ClipRoom v{APP_VERSION}</b> · Copyright © 2026 Arijeet Mohanty · MIT License ·{' '}
+          <button
+            type="button"
+            className="inline-act"
+            onClick={() => openUpdateLink(`https://github.com/${GITHUB_REPO}/`)}
+          >
+            GitHub
           </button>
         </div>
       </div>

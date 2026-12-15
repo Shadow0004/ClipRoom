@@ -1,7 +1,10 @@
 [package]
 name = "cliproom"
-version = "0.5.7"
+version = "0.5.8"
 edition = "2021"
+authors = ["Arijeet Mohanty"]
+license = "MIT"
+repository = "https://github.com/Shadow0004/ClipRoom"
 
 [lib]
 name = "cliproom_lib"

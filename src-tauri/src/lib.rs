@@ -211,11 +211,7 @@ async fn close_active_async(state: &AppState) {
     state.ble.lock().unwrap_or_else(|e| e.into_inner()).stop_all();
 }
 
-fn subnet_broadcast(ip: &str) -> Option<String> {
-    let addr: std::net::Ipv4Addr = ip.parse().ok()?;
-    let [a, b, c, _] = addr.octets();
-    Some(format!("{a}.{b}.{c}.255:{LAN_DISC_PORT}"))
-}
+
 
 async fn run_lan_discovery_beacon(
     room_id: String,
@@ -256,12 +252,9 @@ async fn run_lan_discovery_beacon(
     loop {
         tokio::select! {
             _ = tick.tick() => {
-                let (pkt, lan_ip) = build_packet(&room_id, &burst);
-                let _ = sock.send_to(&pkt, format!("255.255.255.255:{LAN_DISC_PORT}")).await;
-                if let Some(ip) = lan_ip.as_deref() {
-                    if let Some(bcast) = subnet_broadcast(ip) {
-                        let _ = sock.send_to(&pkt, bcast).await;
-                    }
+                let (pkt, _) = build_packet(&room_id, &burst);
+                for bcast in softap::detect_lan_broadcast_addrs(LAN_DISC_PORT) {
+                    let _ = sock.send_to(&pkt, bcast).await;
                 }
             }
             Ok((n, peer)) = sock.recv_from(&mut buf) => {
@@ -284,14 +277,11 @@ async fn scan_lan_rooms() -> Vec<DiscoveredRoom> {
     };
     let _ = sock.set_broadcast(true);
     let probe = b"CLIPROOM_SCAN";
-    let local_lan = softap::detect_lan_ip();
+    let bcast_addrs = softap::detect_lan_broadcast_addrs(LAN_DISC_PORT);
 
     let send_probes = || async {
-        let _ = sock.send_to(probe, format!("255.255.255.255:{LAN_DISC_PORT}")).await;
-        if let Some(ip) = local_lan.as_deref() {
-            if let Some(bcast) = subnet_broadcast(ip) {
-                let _ = sock.send_to(probe, bcast).await;
-            }
+        for bcast in &bcast_addrs {
+            let _ = sock.send_to(probe, bcast).await;
         }
     };
 

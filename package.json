@@ -1,7 +1,9 @@
 {
   "name": "cliproom",
   "private": true,
-  "version": "0.5.7",
+  "version": "0.5.8",
+  "author": "Arijeet Mohanty",
+  "license": "MIT",
   "type": "module",
   "scripts": {
     "dev": "vite",

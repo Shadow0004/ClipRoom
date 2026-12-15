@@ -76,6 +76,62 @@ pub fn detect_lan_ip() -> Option<String> {
     }
 }
 
+/// Computes real directed subnet broadcast addresses (handles /16, /20, /22, /24 college & home subnets)
+/// plus 255.255.255.255 as fallback.
+pub fn detect_lan_broadcast_addrs(port: u16) -> Vec<String> {
+    let mut addrs = vec![format!("255.255.255.255:{port}")];
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        if let Ok(out) = std::process::Command::new("ipconfig")
+            .creation_flags(CREATE_NO_WINDOW)
+            .output()
+        {
+            let text = String::from_utf8_lossy(&out.stdout);
+            let mut last_ip: Option<std::net::Ipv4Addr> = None;
+            for line in text.lines() {
+                let l = line.trim();
+                if l.contains("IPv4 Address") || l.contains("IP Address") {
+                    last_ip = l
+                        .rsplit(':')
+                        .next()
+                        .map(|s| s.trim().trim_end_matches("(Preferred)").trim())
+                        .and_then(|s| s.parse::<std::net::Ipv4Addr>().ok());
+                } else if l.contains("Subnet Mask") {
+                    if let (Some(ip), Some(mask)) = (
+                        last_ip.take(),
+                        l.rsplit(':')
+                            .next()
+                            .map(|s| s.trim())
+                            .and_then(|s| s.parse::<std::net::Ipv4Addr>().ok()),
+                    ) {
+                        if !ip.is_loopback() && !ip.is_link_local() {
+                            let bcast = std::net::Ipv4Addr::from(u32::from(ip) | !u32::from(mask));
+                            let entry = format!("{bcast}:{port}");
+                            if !addrs.contains(&entry) {
+                                addrs.push(entry);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if addrs.len() == 1 {
+        if let Some(ip_str) = detect_lan_ip() {
+            if let Ok(ip) = ip_str.parse::<std::net::Ipv4Addr>() {
+                let [a, b, c, _] = ip.octets();
+                let entry = format!("{a}.{b}.{c}.255:{port}");
+                if !addrs.contains(&entry) {
+                    addrs.push(entry);
+                }
+            }
+        }
+    }
+    addrs
+}
+
 /// Best-effort local IP detection for LAN / Wi-Fi Direct display.
 pub fn detect_host_ip(softap_active: bool) -> String {
     if softap_active {
@@ -177,19 +233,30 @@ pub fn start_burst_ap_with_creds(ssid: &str, passphrase: &str) -> Result<SoftAp,
 
     publisher.Start().map_err(map_err)?;
 
-    // Briefly verify Windows actually transitioned the Soft-AP to Started (not Aborted)
-    for _ in 0..10 {
+    // Wait up to 3 seconds for Windows to confirm Wi-Fi Direct publisher reached Started
+    let mut started = false;
+    for _ in 0..30 {
         match publisher.Status() {
-            Ok(WiFiDirectAdvertisementPublisherStatus::Started) => break,
+            Ok(WiFiDirectAdvertisementPublisherStatus::Started) => {
+                started = true;
+                break;
+            }
             Ok(WiFiDirectAdvertisementPublisherStatus::Aborted) => {
                 let _ = publisher.Stop();
                 return Err(
-                    "Wi-Fi Direct Soft-AP aborted by Windows (keep Wi-Fi radio ON; check adapter supports Wi-Fi Direct)."
+                    "Wi-Fi Direct Soft-AP aborted by Windows (turn off Windows Mobile Hotspot, keep Wi-Fi ON, or use LAN mode)."
                         .into(),
                 );
             }
-            _ => std::thread::sleep(std::time::Duration::from_millis(50)),
+            _ => std::thread::sleep(std::time::Duration::from_millis(100)),
         }
+    }
+    if !started {
+        let _ = publisher.Stop();
+        return Err(
+            "Wi-Fi Direct Soft-AP did not reach Started state within 3s (turn off Windows Mobile Hotspot or use Same Wi-Fi / LAN mode)."
+                .into(),
+        );
     }
 
     Ok(SoftAp {
@@ -366,6 +433,26 @@ pub fn join_burst_wifi(
         .output()
         .map_err(|e| e.to_string())?;
     if conn.status.success() {
+        // Poll up to 8s until Windows confirms the Wi-Fi adapter is associated with the target SSID
+        let mut associated = false;
+        for _ in 0..16 {
+            if let Some(cur) = current_wifi_profile() {
+                if cur.eq_ignore_ascii_case(&ssid) {
+                    associated = true;
+                    break;
+                }
+            }
+            std::thread::sleep(std::time::Duration::from_millis(500));
+        }
+        if !associated {
+            delete_profile(&ssid);
+            if let Some(prev) = previous_profile.as_deref() {
+                let _ = netsh().args(["wlan", "connect", &format!("name={prev}")]).output();
+            }
+            return Err(format!(
+                "Timed out associating with {ssid}. Make sure host Wi-Fi burst is active, or tick LAN mode if on the same Wi-Fi."
+            ));
+        }
         let session = GuestWifiSession {
             created_profile: ssid.clone(),
             previous_profile,

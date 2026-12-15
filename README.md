@@ -140,3 +140,9 @@ Notes: tap a message to copy it (browsers cannot auto-sync the clipboard). The p
 
 ## Large files
 Files of any size stream from disk on the sender and to disk (OPFS) on desktop receivers; the SHA-256 is computed while streaming and sent in `FILE_DONE`. The cap is `MAX_FILE_BYTES` (64 GB) in `hub.rs` and `App.tsx`; the real limit is free disk space on the receiver.
+
+---
+
+## 📄 License
+
+Copyright © 2026 **Arijeet Mohanty** (`Shadow0004`). Released under the [MIT License](LICENSE).

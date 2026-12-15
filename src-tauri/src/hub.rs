@@ -728,7 +728,7 @@ async fn on_bin(hub: &Shared, id: &str, b: Vec<u8>) {
     let payload_len = (b.len() - 16) as u64;
     let now = now_ms();
 
-    let targets: Vec<mpsc::Sender<Message>> = {
+    let targets: Vec<(String, mpsc::Sender<Message>)> = {
         let mut h = hub.lock().unwrap_or_else(|e| e.into_inner());
         h.last_transfer_ms.store(now, Ordering::Relaxed);
         let (recips, overflow) = match h.routes.get_mut(&fid) {
@@ -760,12 +760,70 @@ async fn on_bin(hub: &Shared, id: &str, b: Vec<u8>) {
         }
         recips
             .into_iter()
-            .filter_map(|rid| h.peers.get(&rid).map(|p| p.bulk.clone()))
+            .filter_map(|rid| h.peers.get(&rid).map(|p| (rid, p.bulk.clone())))
             .collect()
     };
 
+    // Fast path: non-blocking try_send to all ready recipients so fast peers never wait on a slow one.
     let m = Message::Binary(b);
-    for t in targets {
-        let _ = t.send(m.clone()).await;
+    let mut slow_targets: Vec<(String, mpsc::Sender<Message>)> = Vec::new();
+    let mut dropped: Vec<String> = Vec::new();
+    for (rid, tx) in targets {
+        match tx.try_send(m.clone()) {
+            Ok(()) => {}
+            Err(mpsc::error::TrySendError::Full(_)) => slow_targets.push((rid, tx)),
+            Err(mpsc::error::TrySendError::Closed(_)) => dropped.push(rid),
+        }
+    }
+
+    // Slow path: wait concurrently with a bounded 2s timeout; if still wedged, drop ONLY that slow recipient.
+    if !slow_targets.is_empty() {
+        let futs = slow_targets.into_iter().map(|(rid, tx)| {
+            let msg = m.clone();
+            async move {
+                match tokio::time::timeout(Duration::from_secs(2), tx.send(msg)).await {
+                    Ok(Ok(())) => None,
+                    _ => Some(rid),
+                }
+            }
+        });
+        for res in futures_util::future::join_all(futs).await {
+            if let Some(rid) = res {
+                dropped.push(rid);
+            }
+        }
+    }
+
+    if !dropped.is_empty() {
+        let mut h = hub.lock().unwrap_or_else(|e| e.into_inner());
+        let mut all_gone = false;
+        if let Some(route) = h.routes.get_mut(&fid) {
+            for rid in &dropped {
+                route.recipients.remove(rid);
+            }
+            all_gone = route.recipients.is_empty();
+            if all_gone {
+                h.routes.remove(&fid);
+            }
+        }
+        for rid in dropped {
+            h.send(
+                &rid,
+                txt(json!({
+                    "type": "FILE_ABORT",
+                    "fileId": fid,
+                    "reason": "Transfer stopped: connection too slow to keep up"
+                })),
+            );
+            h.send(
+                id,
+                txt(json!({
+                    "type": "FILE_REJECT",
+                    "fileId": fid,
+                    "allRejected": all_gone,
+                    "reason": "A recipient's connection was too slow"
+                })),
+            );
+        }
     }
 }

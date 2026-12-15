@@ -83,7 +83,7 @@ function add(o){
     d.appendChild(w);
     if(o.file){const n=document.createElement('b');n.textContent=o.file.name;const bar=document.createElement('div');bar.className='bar';const i=document.createElement('i');bar.appendChild(i);
       const meta=document.createElement('div');meta.className='mut';meta.textContent=fmt(o.file.size)+' · 0%';d.append(n,bar,meta);els.set(o.key,{i,meta,size:o.file.size,d})}
-    else{const t=document.createElement('div');if(o.text&&o.text.includes('\n'))t.className='ml';t.textContent=o.text;d.appendChild(t);d.onclick=()=>copy(o.text)}
+    else{if(o.secret){const lk=document.createElement('div');lk.style.cssText='font-size:11px;color:var(--am);margin-bottom:4px';lk.textContent='🔒 Sensitive · auto-deletes in '+(o.ttl||30)+'s';d.appendChild(lk)}const t=document.createElement('div');if(o.text&&o.text.includes('\n'))t.className='ml';t.textContent=o.text;d.appendChild(t);d.onclick=()=>copy(o.text)}
   }
   const s=$('#stream');s.appendChild(d);s.scrollTop=s.scrollHeight;
 }
@@ -116,7 +116,7 @@ function connect(){
 function onMsg(m){
   if(m.type==='PEER_LIST'){const self=m.peers.find(p=>p.id===me);if(self){const ms=$('#mysig');ms.style.display='';ms.className='bd '+self.signal;ms.textContent='You: '+self.pingMs+'ms '+self.signal}peers=m.peers.filter(p=>p.id!==me);if(target!=='ALL'&&!peers.some(p=>p.id===target))target='ALL';drawPeers()}
   else if(m.type==='PING'){if(ws&&ws.readyState===1)ws.send(JSON.stringify({type:'PONG',sentAtEpochMs:m.sentAtEpochMs}))}
-  else if(m.type==='CLIPBOARD_MSG'){if(m.msgId)seen.add(m.msgId);add({key:m.msgId,from:m.senderName,to:m.targetId==='ALL'?'ALL':'ME',text:m.text!=null?m.text:'[Encrypted message: ask the PC owner to retry]'})}
+  else if(m.type==='CLIPBOARD_MSG'){if(m.msgId)seen.add(m.msgId);const ttl=m.isSecret?Math.max(5,Math.min(300,Number(m.ttlSecs)||30)):0;add({key:m.msgId,from:m.senderName,to:m.targetId==='ALL'?'ALL':'ME',text:m.text!=null?m.text:'[Encrypted message: ask the PC owner to retry]',secret:!!m.isSecret,ttl});if(ttl&&m.msgId){setTimeout(()=>{seen.delete(m.msgId);const el=document.querySelector('[data-mid="'+CSS.escape(m.msgId)+'"]');if(el)el.remove()},ttl*1000)}}
   else if(m.type==='ROOM_CLEARED'){inc.clear();els.clear();seen.clear();$('#stream').innerHTML='';add({sys:1,text:(m.by||'Host')+' cleared room messages.'})}
   else if(m.type==='MSG_DELETED'){seen.delete(m.msgId);const el=document.querySelector('[data-mid="'+CSS.escape(m.msgId)+'"]');if(el)el.remove()}
   else if(m.type==='ROOM_CLOSED'){joined=false;unlockScreen();try{if(ws){ws.onclose=null;ws.close()}}catch(e){}ws=null;inc.clear();els.clear();seen.clear();$('#stream').innerHTML='';$('#banner').classList.add('hide');$('#room').classList.add('hide');$('#lobby').classList.remove('hide');$('#go').disabled=false;$('#err').textContent=m.reason||'Room was closed by the host.'}

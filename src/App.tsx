@@ -28,10 +28,46 @@ type Msg = {
   to: string;
   text?: string;
   secret?: boolean;
+  ttlSecs?: number;
+  expiresAt?: number;
   enc?: boolean;
   file?: FileInfo;
   t: string;
 };
+type ThemeMode = 'solid' | 'wallpaper' | 'translucent';
+type ThemeConfig = {
+  mode: ThemeMode;
+  primary: string;
+  accent: string;
+  dim: number;
+};
+const DEFAULT_THEME: ThemeConfig = { mode: 'solid', primary: '#000000', accent: '#10b981', dim: 0.62 };
+
+function hexToRgb(hexColor: string): [number, number, number] {
+  const clean = hexColor.replace('#', '').trim();
+  if (!/^[0-9a-fA-F]{6}$/.test(clean)) return [16, 185, 129];
+  return [
+    parseInt(clean.slice(0, 2), 16),
+    parseInt(clean.slice(2, 4), 16),
+    parseInt(clean.slice(4, 6), 16),
+  ];
+}
+
+function loadSavedTheme(): ThemeConfig {
+  try {
+    const raw = localStorage.getItem('cliproom_theme_v1');
+    if (!raw) return DEFAULT_THEME;
+    const p = JSON.parse(raw) as Partial<ThemeConfig>;
+    return {
+      mode: p.mode === 'wallpaper' || p.mode === 'translucent' ? p.mode : 'solid',
+      primary: typeof p.primary === 'string' && /^#[0-9a-fA-F]{6}$/.test(p.primary) ? p.primary : DEFAULT_THEME.primary,
+      accent: typeof p.accent === 'string' && /^#[0-9a-fA-F]{6}$/.test(p.accent) ? p.accent : DEFAULT_THEME.accent,
+      dim: typeof p.dim === 'number' && p.dim >= 0.15 && p.dim <= 0.92 ? p.dim : DEFAULT_THEME.dim,
+    };
+  } catch {
+    return DEFAULT_THEME;
+  }
+}
 type RadioTelemetry = {
   roomId: string;
   pin: string;
@@ -150,7 +186,7 @@ function pickTagline(exclude?: string): string {
   return next;
 }
 
-const APP_VERSION = "0.5.5";
+const APP_VERSION = "0.5.6";
 const GITHUB_REPO = "Shadow0004/ClipRoom";
 const UPDATE_API_URL = `https://api.github.com/repos/${GITHUB_REPO}/releases/latest`;
 const RELEASES_PAGE_URL = `https://github.com/${GITHUB_REPO}/releases/latest`;
@@ -243,10 +279,21 @@ export default function App() {
   const [peers, setPeers] = useState<Peer[]>([]);
   const [mePeer, setMePeer] = useState<Peer | null>(null);
   const [showSettings, setShowSettings] = useState(false);
+  const [theme, setTheme] = useState<ThemeConfig>(() => loadSavedTheme());
+  const [wallpaperUrl, setWallpaperUrl] = useState<string>(() => localStorage.getItem('cliproom_theme_wp') ?? '');
+  const [secretTtl, setSecretTtl] = useState<number>(() => {
+    const n = Number(localStorage.getItem('cliproom_secret_ttl') ?? '30');
+    return Number.isFinite(n) && n >= 5 && n <= 300 ? n : 30;
+  });
+  const [nowTick, setNowTick] = useState(() => Date.now());
+  const [editingName, setEditingName] = useState(false);
+  const [renameDraft, setRenameDraft] = useState('');
   const [updateInfo, setUpdateInfo] = useState<UpdateInfo | null>(null);
   const [updateDismissed, setUpdateDismissed] = useState(false);
   const [checkingUpdate, setCheckingUpdate] = useState(false);
   const [updateStatus, setUpdateStatus] = useState('');
+  const [installingUpdate, setInstallingUpdate] = useState(false);
+  const [updateInstallErr, setUpdateInstallErr] = useState('');
   const updateCheckedOk = useRef(false);
   const [saveDir, setSaveDir] = useState(() => localStorage.getItem('cliproom_save_dir') ?? '');
   const [defaultSaveDir, setDefaultSaveDir] = useState('');
@@ -284,6 +331,73 @@ export default function App() {
     void purgeStore(); // clear leftovers from a previous crashed session
     invoke<string>('get_default_save_dir').then((d) => setDefaultSaveDir(d)).catch(() => { });
   }, []);
+
+  // Apply user theme (Primary color, Secondary accent/border, Wallpaper or Translucent mode)
+  useEffect(() => {
+    const root = document.documentElement;
+    const [pr, pg, pb] = hexToRgb(theme.primary);
+    const [ar, ag, ab] = hexToRgb(theme.accent);
+    const panelSolid = `rgb(${Math.min(255, pr + 10)}, ${Math.min(255, pg + 10)}, ${Math.min(255, pb + 13)})`;
+    root.style.setProperty('--bg', theme.primary);
+    root.style.setProperty('--em', theme.accent);
+    root.style.setProperty('--line', `rgba(${ar}, ${ag}, ${ab}, 0.34)`);
+    root.style.setProperty('--me-bg', `rgba(${ar}, ${ag}, ${ab}, 0.24)`);
+    root.style.setProperty('--me-line', `rgba(${ar}, ${ag}, ${ab}, 0.55)`);
+    root.style.setProperty('--wp-dim', String(theme.dim));
+    if (theme.mode === 'translucent') {
+      root.style.setProperty('--panel', `rgba(${pr}, ${pg}, ${pb}, 0.52)`);
+      root.style.setProperty('--wp-img', 'none');
+    } else if (theme.mode === 'wallpaper' && wallpaperUrl) {
+      root.style.setProperty('--panel', `rgba(${pr}, ${pg}, ${pb}, 0.72)`);
+      root.style.setProperty('--wp-img', `url("${wallpaperUrl}")`);
+    } else {
+      root.style.setProperty('--panel', panelSolid);
+      root.style.setProperty('--wp-img', 'none');
+    }
+    document.body.classList.toggle('theme-wallpaper', theme.mode === 'wallpaper' && !!wallpaperUrl);
+    document.body.classList.toggle('theme-translucent', theme.mode === 'translucent');
+    try {
+      localStorage.setItem('cliproom_theme_v1', JSON.stringify(theme));
+    } catch { }
+  }, [theme, wallpaperUrl]);
+
+  // Live countdown & universal auto-delete for expired sensitive messages
+  useEffect(() => {
+    const hasExpiring = msgs.some((m) => typeof m.expiresAt === 'number');
+    if (!hasExpiring) return;
+    const id = window.setInterval(() => {
+      const now = Date.now();
+      setNowTick(now);
+      setMsgs((prev) => {
+        const expired = prev.filter((m) => typeof m.expiresAt === 'number' && now >= m.expiresAt);
+        if (expired.length === 0) return prev;
+        for (const m of expired) {
+          seenMsgIds.current.delete(m.key);
+          if (m.me && ws.current?.readyState === WebSocket.OPEN) {
+            try {
+              ws.current.send(JSON.stringify({ type: 'DELETE_MSG', msgId: m.key }));
+            } catch { }
+          }
+          if (m.text) {
+            const secretText = m.text;
+            readText()
+              .then((cur) => {
+                if (cur === secretText) {
+                  writingClip.current = true;
+                  return clear().finally(() => {
+                    last.current = '';
+                    writingClip.current = false;
+                  });
+                }
+              })
+              .catch(() => { });
+          }
+        }
+        return prev.filter((m) => !(typeof m.expiresAt === 'number' && now >= m.expiresAt));
+      });
+    }, 1000);
+    return () => window.clearInterval(id);
+  }, [msgs]);
   const toastTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const reconnectAbort = useRef(false);
   const connGen = useRef(0);
@@ -379,12 +493,13 @@ export default function App() {
     return () => clearInterval(t);
   }, [screen, isHost]);
 
-  async function copySecretAware(text: string, isSecret?: boolean) {
+  async function copySecretAware(text: string, isSecret?: boolean, ttlSecs?: number) {
     writingClip.current = true;
+    const wipeSecs = Math.max(5, Math.min(300, ttlSecs ?? secretTtl));
     try {
       await writeText(text);
       last.current = text;
-      flash(isSecret ? 'Copied (auto-clears in 30s)' : 'Copied to clipboard');
+      flash(isSecret ? `Copied (auto-clears in ${wipeSecs}s)` : 'Copied to clipboard');
       if (isSecret) {
         setTimeout(async () => {
           try {
@@ -397,7 +512,7 @@ export default function App() {
           } catch {
             writingClip.current = false;
           }
-        }, 30000);
+        }, wipeSecs * 1000);
       }
     } finally {
       writingClip.current = false;
@@ -560,12 +675,15 @@ export default function App() {
           text = '[Unable to decrypt message]';
         }
       }
+      const msgTtl = m.isSecret ? Math.max(5, Math.min(300, Number(m.ttlSecs) || secretTtl)) : undefined;
       add({
         key: m.msgId,
         from: m.senderName,
         to: m.targetId === 'ALL' ? 'ALL' : 'ME',
         text,
-        secret: m.isSecret,
+        secret: !!m.isSecret,
+        ttlSecs: msgTtl,
+        expiresAt: msgTtl ? Date.now() + msgTtl * 1000 : undefined,
         enc,
       });
       if (autoR.current && text && !text.startsWith('[Unable to decrypt')) {
@@ -1071,6 +1189,7 @@ export default function App() {
       senderName: nameR.current,
       targetId: tgt.current,
       isSecret,
+      ...(isSecret ? { ttlSecs: secretTtl } : {}),
       timestamp: Date.now(),
     };
     let enc = false;
@@ -1082,7 +1201,16 @@ export default function App() {
       payload = { ...payload, text };
     }
     ws.current.send(JSON.stringify(payload));
-    add({ key: msgId, me: true, to: tgt.current, text, secret: isSecret, enc });
+    add({
+      key: msgId,
+      me: true,
+      to: tgt.current,
+      text,
+      secret: isSecret,
+      ttlSecs: isSecret ? secretTtl : undefined,
+      expiresAt: isSecret ? Date.now() + secretTtl * 1000 : undefined,
+      enc,
+    });
     return true;
   }
 
@@ -1386,6 +1514,26 @@ export default function App() {
     });
   };
 
+  const installUpdateInApp = async (info: UpdateInfo) => {
+    if (installingUpdate) return;
+    if (!info.downloadUrl.toLowerCase().endsWith('.exe')) {
+      openUpdateLink(info.releaseUrl);
+      return;
+    }
+    setUpdateInstallErr('');
+    setInstallingUpdate(true);
+    setUpdateStatus(`Downloading & installing v${info.version}…`);
+    try {
+      await invoke('download_and_install_update', { url: info.downloadUrl });
+      setUpdateStatus(`Launching v${info.version} installer…`);
+    } catch (e) {
+      const msg = e instanceof Error ? e.message : String(e);
+      setUpdateInstallErr(msg);
+      setUpdateStatus(`Update failed: ${msg}`);
+      setInstallingUpdate(false);
+    }
+  };
+
   useEffect(() => {
     const startTimer = window.setTimeout(() => {
       void checkForUpdates(false);
@@ -1402,7 +1550,271 @@ export default function App() {
     };
   }, []);
 
+  function handleWallpaperPick(file: File) {
+    const reader = new FileReader();
+    reader.onload = () => {
+      const img = new Image();
+      img.onload = () => {
+        const maxDim = 1600;
+        const scale = Math.min(1, maxDim / Math.max(img.width, img.height));
+        const w = Math.max(1, Math.round(img.width * scale));
+        const h = Math.max(1, Math.round(img.height * scale));
+        const canvas = document.createElement('canvas');
+        canvas.width = w;
+        canvas.height = h;
+        const ctx = canvas.getContext('2d');
+        if (!ctx) return;
+        ctx.drawImage(img, 0, 0, w, h);
+        const dataUrl = canvas.toDataURL('image/jpeg', 0.78);
+        try {
+          localStorage.setItem('cliproom_theme_wp', dataUrl);
+          setWallpaperUrl(dataUrl);
+          setTheme((prev) => ({ ...prev, mode: 'wallpaper' }));
+          flash('Wallpaper applied');
+        } catch {
+          flash('Image too large to save — try a smaller wallpaper');
+        }
+      };
+      img.src = String(reader.result || '');
+    };
+    reader.readAsDataURL(file);
+  }
+
+  function submitRename() {
+    const clean = renameDraft.trim().slice(0, 16);
+    setEditingName(false);
+    if (!clean || clean === nameR.current) return;
+    setName(clean);
+    nameR.current = clean;
+    if (rememberName) localStorage.setItem('cliproom_saved_name', clean);
+    if (ws.current?.readyState === WebSocket.OPEN) {
+      ws.current.send(JSON.stringify({ type: 'RENAME', displayName: clean }));
+    }
+    setMePeer((prev) => (prev ? { ...prev, name: clean } : prev));
+    flash(`Renamed to ${clean}`);
+  }
+
   const nameOf = (id: string) => (id === 'ALL' ? 'Everyone' : peers.find((p) => p.id === id)?.name ?? 'peer');
+
+  const settingsModal = showSettings ? (
+    <div className="egg-page" onClick={() => setShowSettings(false)}>
+      <div className="egg-card settings-card" onClick={(e) => e.stopPropagation()}>
+        <div className="egg-tag mono">CLIPROOM SETTINGS · v{APP_VERSION}</div>
+
+        <h3 style={{ margin: '0 0 4px' }}>Appearance &amp; Stealth Theme</h3>
+        <div className="tabs">
+          {(['solid', 'wallpaper', 'translucent'] as ThemeMode[]).map((m) => (
+            <button
+              key={m}
+              type="button"
+              className={theme.mode === m ? 'on' : ''}
+              onClick={() => setTheme((prev) => ({ ...prev, mode: m }))}
+            >
+              {m === 'solid' ? 'Solid' : m === 'wallpaper' ? 'Wallpaper' : 'Translucent'}
+            </button>
+          ))}
+        </div>
+
+        <div className="theme-row">
+          <label className="fmeta">Primary (Background)</label>
+          <div className="swatch-row">
+            {['#000000', '#0b1120', '#121212', '#04140e'].map((c) => (
+              <button
+                key={c}
+                type="button"
+                className={'swatch' + (theme.primary.toLowerCase() === c ? ' on' : '')}
+                style={{ background: c }}
+                title={c}
+                onClick={() => setTheme((prev) => ({ ...prev, primary: c }))}
+              />
+            ))}
+            <input
+              type="color"
+              className="color-pick"
+              value={theme.primary}
+              title="Pick custom background color"
+              onChange={(e) => setTheme((prev) => ({ ...prev, primary: e.target.value }))}
+            />
+          </div>
+        </div>
+
+        <div className="theme-row">
+          <label className="fmeta">Secondary (Accent &amp; Borders)</label>
+          <div className="swatch-row">
+            {['#10b981', '#38bdf8', '#a855f7', '#f59e0b', '#71717a'].map((c) => (
+              <button
+                key={c}
+                type="button"
+                className={'swatch' + (theme.accent.toLowerCase() === c ? ' on' : '')}
+                style={{ background: c }}
+                title={c}
+                onClick={() => setTheme((prev) => ({ ...prev, accent: c }))}
+              />
+            ))}
+            <input
+              type="color"
+              className="color-pick"
+              value={theme.accent}
+              title="Pick custom accent/border color"
+              onChange={(e) => setTheme((prev) => ({ ...prev, accent: e.target.value }))}
+            />
+          </div>
+        </div>
+
+        {theme.mode === 'wallpaper' && (
+          <div className="custom-wifi-box">
+            <div className="row-between">
+              <label className="mini-btn em" style={{ cursor: 'pointer' }}>
+                Choose Wallpaper Image
+                <input
+                  type="file"
+                  accept="image/*"
+                  hidden
+                  onChange={(e) => {
+                    const f = e.target.files?.[0];
+                    if (f) handleWallpaperPick(f);
+                    e.target.value = '';
+                  }}
+                />
+              </label>
+              {wallpaperUrl && (
+                <button
+                  type="button"
+                  className="mini-btn"
+                  onClick={() => {
+                    localStorage.removeItem('cliproom_theme_wp');
+                    setWallpaperUrl('');
+                    setTheme((prev) => ({ ...prev, mode: 'solid' }));
+                  }}
+                >
+                  Remove
+                </button>
+              )}
+            </div>
+            <label className="fmeta row-between">
+              <span>Stealth dim overlay: {Math.round(theme.dim * 100)}%</span>
+              <input
+                type="range"
+                min={20}
+                max={90}
+                value={Math.round(theme.dim * 100)}
+                onChange={(e) => setTheme((prev) => ({ ...prev, dim: Number(e.target.value) / 100 }))}
+              />
+            </label>
+          </div>
+        )}
+
+        <div className="egg-actions" style={{ justifyContent: 'flex-start' }}>
+          <button
+            type="button"
+            className="mini-btn"
+            onClick={() => {
+              localStorage.removeItem('cliproom_theme_v1');
+              localStorage.removeItem('cliproom_theme_wp');
+              setWallpaperUrl('');
+              setTheme(DEFAULT_THEME);
+              flash('Theme reset to AMOLED default');
+            }}
+          >
+            Reset Theme
+          </button>
+        </div>
+
+        <div className="settings-divider" />
+        <h3 style={{ margin: '0 0 4px' }}>Sensitive Message Auto-Delete</h3>
+        <label className="fmeta row-between">
+          <span>Auto-wipe sensitive messages for everyone after:</span>
+          <select
+            className="sel-box"
+            value={secretTtl}
+            onChange={(e) => {
+              const v = Number(e.target.value);
+              setSecretTtl(v);
+              localStorage.setItem('cliproom_secret_ttl', String(v));
+            }}
+          >
+            <option value={10}>10 sec</option>
+            <option value={15}>15 sec</option>
+            <option value={30}>30 sec</option>
+            <option value={60}>60 sec</option>
+            <option value={120}>2 min</option>
+          </select>
+        </label>
+
+        <div className="settings-divider" />
+        <h3 style={{ margin: '0 0 4px' }}>File Storage Location</h3>
+        <div className="fmeta" style={{ textAlign: 'left' }}>
+          Received files saved via &ldquo;Save file&rdquo; go into this folder:
+        </div>
+        <input
+          className="t mono"
+          placeholder={defaultSaveDir || 'Downloads\\ClipRoom'}
+          value={saveDir}
+          onChange={(e) => {
+            const v = e.target.value;
+            setSaveDir(v);
+            if (v.trim()) localStorage.setItem('cliproom_save_dir', v);
+            else localStorage.removeItem('cliproom_save_dir');
+          }}
+        />
+        <div className="fmeta" style={{ textAlign: 'left' }}>
+          Default: <span className="mono">{defaultSaveDir || 'Downloads\\ClipRoom'}</span>
+        </div>
+        <div className="egg-actions" style={{ justifyContent: 'flex-start' }}>
+          <button
+            type="button"
+            className="btn ghost"
+            onClick={() => {
+              setSaveDir('');
+              localStorage.removeItem('cliproom_save_dir');
+              flash('Reset to default Downloads folder');
+            }}
+          >
+            Reset Default
+          </button>
+          <button
+            type="button"
+            className="btn ghost"
+            onClick={() => invoke('open_save_dir', { targetDir: saveDir.trim() || null }).catch(() => { })}
+          >
+            Open Folder
+          </button>
+        </div>
+
+        <div className="settings-divider" />
+        <h3 style={{ margin: '0 0 4px' }}>Software Updates</h3>
+        <div className="fmeta" style={{ textAlign: 'left' }}>
+          Current version: <span className="mono">v{APP_VERSION}</span> · Automatically checks when online.
+        </div>
+        {updateStatus && <div className="update-status">{updateStatus}</div>}
+        <div className="egg-actions" style={{ justifyContent: 'space-between' }}>
+          <div style={{ display: 'flex', gap: 8 }}>
+            <button
+              type="button"
+              className="btn ghost"
+              disabled={checkingUpdate}
+              onClick={() => void checkForUpdates(true)}
+            >
+              {checkingUpdate ? 'Checking…' : 'Check for updates'}
+            </button>
+            {updateInfo && (
+              <button
+                type="button"
+                className="btn"
+                disabled={installingUpdate}
+                onClick={() => void installUpdateInApp(updateInfo)}
+              >
+                {installingUpdate ? 'Installing…' : `Install v${updateInfo.version}`}
+              </button>
+            )}
+          </div>
+          <button type="button" className="btn" onClick={() => setShowSettings(false)}>
+            Done
+          </button>
+        </div>
+      </div>
+    </div>
+  ) : null;
 
   if (screen === 'lobby') {
     return (
@@ -1537,8 +1949,11 @@ export default function App() {
                       setNonceIn(r.burstActive && r.burstNonce !== '0000' ? r.burstNonce : '');
                       const lan = r.lanIp ?? '';
                       setDiscoveredLanIp(lan);
-                      if (lan && (skipWifi || r.staticWifi)) {
+                      if (lan) {
                         setHostIp(lan);
+                        if (r.source.includes('Same Wi-Fi') || r.staticWifi) {
+                          setSkip(true);
+                        }
                       }
                       if (r.staticWifi && !lan) {
                         setErr(`Room ${r.roomId} uses Custom/Static Wi-Fi — connect to its SSID manually (or scan host QR) and tick LAN mode.`);
@@ -1654,79 +2069,7 @@ export default function App() {
             using Sanskrit
           </button>
         </footer>
-        {showSettings && (
-          <div className="egg-page" onClick={() => setShowSettings(false)}>
-            <div className="egg-card settings-card" onClick={(e) => e.stopPropagation()}>
-              <div className="egg-tag mono">CLIPROOM SETTINGS · v{APP_VERSION}</div>
-              <h3 style={{ margin: '0 0 4px' }}>File Storage Location</h3>
-              <div className="fmeta" style={{ textAlign: 'left' }}>
-                Received files saved via &ldquo;Save file&rdquo; go into this folder:
-              </div>
-              <input
-                className="t mono"
-                placeholder={defaultSaveDir || 'Downloads\ClipRoom'}
-                value={saveDir}
-                onChange={(e) => {
-                  const v = e.target.value;
-                  setSaveDir(v);
-                  if (v.trim()) localStorage.setItem('cliproom_save_dir', v);
-                  else localStorage.removeItem('cliproom_save_dir');
-                }}
-              />
-              <div className="fmeta" style={{ textAlign: 'left' }}>
-                Default: <span className="mono">{defaultSaveDir || 'Downloads\ClipRoom'}</span>
-              </div>
-              <div className="egg-actions">
-                <button
-                  type="button"
-                  className="btn ghost"
-                  onClick={() => {
-                    setSaveDir('');
-                    localStorage.removeItem('cliproom_save_dir');
-                    flash('Reset to default Downloads folder');
-                  }}
-                >
-                  Reset Default
-                </button>
-                <button
-                  type="button"
-                  className="btn ghost"
-                  onClick={() => invoke('open_save_dir', { targetDir: saveDir.trim() || null }).catch(() => { })}
-                >
-                  Open Folder
-                </button>
-                <button type="button" className="btn" onClick={() => setShowSettings(false)}>
-                  Done
-                </button>
-              </div>
-              <div className="settings-divider" />
-              <h3 style={{ margin: '0 0 4px' }}>Software Updates</h3>
-              <div className="fmeta" style={{ textAlign: 'left' }}>
-                Current version: <span className="mono">v{APP_VERSION}</span> · Automatically checks when online.
-              </div>
-              {updateStatus && <div className="update-status">{updateStatus}</div>}
-              <div className="egg-actions" style={{ justifyContent: 'flex-start' }}>
-                <button
-                  type="button"
-                  className="btn ghost"
-                  disabled={checkingUpdate}
-                  onClick={() => void checkForUpdates(true)}
-                >
-                  {checkingUpdate ? 'Checking…' : 'Check for updates'}
-                </button>
-                {updateInfo && (
-                  <button
-                    type="button"
-                    className="btn"
-                    onClick={() => openUpdateLink(updateInfo.downloadUrl)}
-                  >
-                    Download v{updateInfo.version}
-                  </button>
-                )}
-              </div>
-            </div>
-          </div>
-        )}
+        {settingsModal}
         {updateInfo && !updateDismissed && (
           <div className="update-pop" role="status" aria-live="polite">
             <div className="update-pop-head">
@@ -1745,15 +2088,19 @@ export default function App() {
             </div>
             <div className="update-pop-title">{updateInfo.title}</div>
             <div className="update-pop-notes">
-              A newer ClipRoom build is ready. Update to stay in sync with everyone.
+              {installingUpdate
+                ? 'Downloading installer in-app… ClipRoom will close to finish updating.'
+                : 'A newer ClipRoom build is ready. Install directly without leaving the app.'}
             </div>
+            {updateInstallErr && <div className="err" style={{ marginTop: 0 }}>{updateInstallErr}</div>}
             <div className="update-pop-actions">
               <button
                 type="button"
                 className="btn"
-                onClick={() => openUpdateLink(updateInfo.downloadUrl)}
+                disabled={installingUpdate}
+                onClick={() => void installUpdateInApp(updateInfo)}
               >
-                Download update
+                {installingUpdate ? 'Downloading…' : 'Update now'}
               </button>
               {updateInfo.downloadUrl !== updateInfo.releaseUrl && (
                 <button
@@ -1949,7 +2296,37 @@ export default function App() {
             <div className="peer self-peer" title="Your live connection to the room hub">
               <div className="av">{mePeer.name[0] || 'Y'}</div>
               <div className="pi">
-                <b>{mePeer.name} (You)</b>
+                {editingName ? (
+                  <div className="rename-row">
+                    <input
+                      className="rename-in"
+                      maxLength={16}
+                      autoFocus
+                      value={renameDraft}
+                      onChange={(e) => setRenameDraft(e.target.value)}
+                      onKeyDown={(e) => {
+                        if (e.key === 'Enter') submitRename();
+                        if (e.key === 'Escape') setEditingName(false);
+                      }}
+                    />
+                    <button type="button" className="mini-btn em" onClick={submitRename}>✓</button>
+                  </div>
+                ) : (
+                  <b className="self-name-row">
+                    <span>{mePeer.name} (You)</span>
+                    <button
+                      type="button"
+                      className="rename-btn"
+                      title="Rename your display name"
+                      onClick={() => {
+                        setRenameDraft(mePeer.name);
+                        setEditingName(true);
+                      }}
+                    >
+                      ✏️
+                    </button>
+                  </b>
+                )}
                 <small className="mono">{mePeer.pingMs} ms</small>
               </div>
               <span className={'badge ' + mePeer.signal}>{mePeer.signal}</span>
@@ -2019,6 +2396,9 @@ export default function App() {
               History
             </button>
           )}
+          <button className="btn ghost" title="Theme, Sensitive Timer & App Settings" onClick={() => setShowSettings(true)}>
+            ⚙️
+          </button>
           <button className="btn ghost" title="Clear local messages" onClick={clearStream}>
             Clear
           </button>
@@ -2044,7 +2424,7 @@ export default function App() {
               <div
                 key={m.key}
                 className={'b' + (m.me ? ' me' : '')}
-                onClick={() => m.text && copySecretAware(m.text, m.secret)}
+                onClick={() => m.text && copySecretAware(m.text, m.secret, m.ttlSecs)}
               >
                 <div className="who">
                   {m.me ? `You → ${nameOf(m.to)}` : `${m.from} → ${m.to === 'ALL' ? 'Everyone' : 'You'}`} · {m.t}
@@ -2063,7 +2443,12 @@ export default function App() {
                     </button>
                   )}
                 </div>
-                {m.secret && <div className="lock">Sensitive: clipboard clears after 30 s</div>}
+                {m.secret && (
+                  <div className="lock">
+                    🔒 Sensitive · auto-deletes in{' '}
+                    {m.expiresAt ? Math.max(0, Math.ceil((m.expiresAt - nowTick) / 1000)) : (m.ttlSecs ?? secretTtl)}s
+                  </div>
+                )}
                 {m.text}
                 {m.file && (
                   <>
@@ -2169,7 +2554,7 @@ export default function App() {
             />
             <button
               className={'ic' + (secret ? ' on' : '')}
-              title="Mark as sensitive (30s auto-wipe)"
+              title={`Mark as sensitive (auto-deletes for everyone in ${secretTtl}s)`}
               onClick={() => setSecret(!secret)}
             >
               🔒
@@ -2253,6 +2638,7 @@ export default function App() {
           </div>
         </div>
       )}
+      {settingsModal}
       {toast && (
         <div className="toast" style={undoItem ? { pointerEvents: 'auto' } : undefined}>
           {toast}

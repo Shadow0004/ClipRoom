@@ -700,6 +700,22 @@ fn on_text(hub: &Shared, id: &str, t: &str) {
                 }
             }
         }
+        "RENAME" => {
+            if let Some(raw) = v["displayName"].as_str() {
+                let clean: String = raw
+                    .trim()
+                    .chars()
+                    .filter(|c| !c.is_control())
+                    .take(16)
+                    .collect();
+                if !clean.is_empty() {
+                    if let Some(p) = h.peers.get_mut(id) {
+                        p.name = clean;
+                    }
+                    h.roster();
+                }
+            }
+        }
         _ => {}
     }
 }

@@ -8,7 +8,9 @@ use std::sync::{
     Arc, Mutex,
 };
 use std::time::Duration;
-use tokio::{net::TcpListener, sync::watch, task::JoinHandle};
+use tokio::{net::{TcpListener, UdpSocket}, sync::watch, task::JoinHandle};
+
+const LAN_DISC_PORT: u16 = 8766;
 
 const FIRST_JOIN_GRACE_SECS: u64 = 120; // Keep initial Wi-Fi awake for 2 min so first guest can join easily
 
@@ -34,6 +36,7 @@ struct ActiveRoom {
     stop: watch::Sender<bool>,
     hub_task: JoinHandle<()>,
     wd_task: JoinHandle<()>,
+    disc_task: JoinHandle<()>,
     burst: Arc<Mutex<BurstState>>,
     last_transfer_ms: Arc<AtomicU64>,
     peer_count: Arc<AtomicUsize>,
@@ -203,8 +206,158 @@ async fn close_active_async(state: &AppState) {
         // Wait briefly for the previous TcpListener task to drop port 8765 cleanly
         let _ = tokio::time::timeout(Duration::from_millis(800), active.hub_task).await;
         let _ = tokio::time::timeout(Duration::from_millis(400), active.wd_task).await;
+        let _ = tokio::time::timeout(Duration::from_millis(400), active.disc_task).await;
     }
     state.ble.lock().unwrap_or_else(|e| e.into_inner()).stop_all();
+}
+
+fn subnet_broadcast(ip: &str) -> Option<String> {
+    let addr: std::net::Ipv4Addr = ip.parse().ok()?;
+    let [a, b, c, _] = addr.octets();
+    Some(format!("{a}.{b}.{c}.255:{LAN_DISC_PORT}"))
+}
+
+async fn run_lan_discovery_beacon(
+    room_id: String,
+    burst: Arc<Mutex<BurstState>>,
+    mut stop: watch::Receiver<bool>,
+) {
+    let sock = match UdpSocket::bind(format!("0.0.0.0:{LAN_DISC_PORT}")).await {
+        Ok(s) => s,
+        Err(_) => return,
+    };
+    let _ = sock.set_broadcast(true);
+    let mut tick = tokio::time::interval(Duration::from_millis(1500));
+    let mut buf = [0u8; 256];
+
+    let build_packet = |rid: &str, b_arc: &Arc<Mutex<BurstState>>| -> (Vec<u8>, Option<String>) {
+        let lan_ip = softap::detect_lan_ip();
+        let (ssid, burst_active, static_wifi, nonce) = {
+            let b = b_arc.lock().unwrap_or_else(|e| e.into_inner());
+            (
+                b.ssid.clone(),
+                b.active && b.ap_error.is_none(),
+                b.static_ssid.is_some(),
+                b.nonce.clone(),
+            )
+        };
+        let payload = serde_json::json!({
+            "cliproom": 1,
+            "roomId": rid,
+            "ssid": ssid,
+            "lanIp": lan_ip,
+            "burstActive": burst_active,
+            "staticWifi": static_wifi,
+            "burstNonce": nonce,
+        });
+        (payload.to_string().into_bytes(), lan_ip)
+    };
+
+    loop {
+        tokio::select! {
+            _ = tick.tick() => {
+                let (pkt, lan_ip) = build_packet(&room_id, &burst);
+                let _ = sock.send_to(&pkt, format!("255.255.255.255:{LAN_DISC_PORT}")).await;
+                if let Some(ip) = lan_ip.as_deref() {
+                    if let Some(bcast) = subnet_broadcast(ip) {
+                        let _ = sock.send_to(&pkt, bcast).await;
+                    }
+                }
+            }
+            Ok((n, peer)) = sock.recv_from(&mut buf) => {
+                if let Ok(msg) = std::str::from_utf8(&buf[..n]) {
+                    if msg.trim() == "CLIPROOM_SCAN" {
+                        let (pkt, _) = build_packet(&room_id, &burst);
+                        let _ = sock.send_to(&pkt, peer).await;
+                    }
+                }
+            }
+            _ = stop.changed() => break,
+        }
+    }
+}
+
+async fn scan_lan_rooms() -> Vec<DiscoveredRoom> {
+    let sock = match UdpSocket::bind("0.0.0.0:0").await {
+        Ok(s) => s,
+        Err(_) => return Vec::new(),
+    };
+    let _ = sock.set_broadcast(true);
+    let probe = b"CLIPROOM_SCAN";
+    let local_lan = softap::detect_lan_ip();
+
+    let send_probes = || async {
+        let _ = sock.send_to(probe, format!("255.255.255.255:{LAN_DISC_PORT}")).await;
+        if let Some(ip) = local_lan.as_deref() {
+            if let Some(bcast) = subnet_broadcast(ip) {
+                let _ = sock.send_to(probe, bcast).await;
+            }
+        }
+    };
+
+    send_probes().await;
+    let mut found: std::collections::HashMap<String, DiscoveredRoom> = std::collections::HashMap::new();
+    let mut buf = [0u8; 1024];
+    let deadline = tokio::time::Instant::now() + Duration::from_millis(950);
+    let mut resent = false;
+
+    loop {
+        let now = tokio::time::Instant::now();
+        if now >= deadline {
+            break;
+        }
+        if !resent && deadline.saturating_duration_since(now) <= Duration::from_millis(650) {
+            resent = true;
+            send_probes().await;
+        }
+        let wait = (deadline - now).min(Duration::from_millis(200));
+        match tokio::time::timeout(wait, sock.recv_from(&mut buf)).await {
+            Ok(Ok((n, peer))) => {
+                let Ok(v) = serde_json::from_slice::<serde_json::Value>(&buf[..n]) else { continue };
+                if v["cliproom"].as_u64() != Some(1) {
+                    continue;
+                }
+                let Some(rid_raw) = v["roomId"].as_str() else { continue };
+                if !softap::is_valid_hex4(rid_raw) {
+                    continue;
+                }
+                let room_id = rid_raw.to_ascii_uppercase();
+                let peer_ip = match peer.ip() {
+                    std::net::IpAddr::V4(ip4) if !ip4.is_loopback() && !ip4.is_unspecified() => {
+                        Some(ip4.to_string())
+                    }
+                    _ => v["lanIp"].as_str().map(|s| s.to_string()),
+                };
+                let ssid = v["ssid"]
+                    .as_str()
+                    .filter(|s| !s.is_empty())
+                    .map(|s| s.to_string())
+                    .unwrap_or_else(|| format!("ClipRoom-{room_id}"));
+                let burst_active = v["burstActive"].as_bool().unwrap_or(false);
+                let static_wifi = v["staticWifi"].as_bool().unwrap_or(false);
+                let burst_nonce = v["burstNonce"]
+                    .as_str()
+                    .filter(|s| softap::is_valid_hex4(s))
+                    .unwrap_or("")
+                    .to_ascii_uppercase();
+                found.insert(
+                    room_id.clone(),
+                    DiscoveredRoom {
+                        room_id,
+                        ssid,
+                        source: "Same Wi-Fi / LAN".into(),
+                        signal: "High".into(),
+                        burst_active,
+                        static_wifi,
+                        burst_nonce,
+                        lan_ip: peer_ip,
+                    },
+                );
+            }
+            _ => {}
+        }
+    }
+    found.into_values().collect()
 }
 
 #[tauri::command]
@@ -264,6 +417,11 @@ async fn create_room(
     let wd_peers = peer_count.clone();
     let wd_had_guest = has_had_guest.clone();
     let wd_ble = state.ble.clone();
+    let disc_task = tokio::spawn(run_lan_discovery_beacon(
+        room_id.clone(),
+        burst.clone(),
+        rx.clone(),
+    ));
     let mut wd_stop = rx;
     let wd_task = tokio::spawn(async move {
         let mut interval = tokio::time::interval(Duration::from_secs(1));
@@ -310,6 +468,7 @@ async fn create_room(
         stop: tx,
         hub_task,
         wd_task,
+        disc_task,
         burst,
         last_transfer_ms,
         peer_count,
@@ -490,9 +649,30 @@ async fn scan_rooms(state: tauri::State<'_, AppState>) -> Result<Vec<DiscoveredR
         })
         .collect();
 
-    let wifi_nets = tokio::task::spawn_blocking(softap::scan_burst_networks)
-        .await
-        .unwrap_or_default();
+    let (lan_rooms, wifi_nets) = tokio::join!(
+        scan_lan_rooms(),
+        async {
+            tokio::task::spawn_blocking(softap::scan_burst_networks)
+                .await
+                .unwrap_or_default()
+        }
+    );
+
+    for lr in lan_rooms {
+        if let Some(existing) = results.iter_mut().find(|r| r.room_id == lr.room_id) {
+            existing.source = "Same Wi-Fi + BLE".into();
+            if lr.lan_ip.is_some() {
+                existing.lan_ip = lr.lan_ip;
+            }
+            if !existing.burst_active && lr.burst_active {
+                existing.burst_active = true;
+                existing.burst_nonce = lr.burst_nonce;
+                existing.ssid = lr.ssid;
+            }
+        } else {
+            results.insert(0, lr);
+        }
+    }
 
     for net in wifi_nets {
         let parts: Vec<&str> = net.split('-').collect();
@@ -728,6 +908,118 @@ async fn open_external_url(url: String) -> Result<(), String> {
     .map_err(|e| format!("Open URL task failed: {e}"))?
 }
 
+#[tauri::command]
+async fn download_and_install_update(url: String, app: tauri::AppHandle) -> Result<(), String> {
+    let trimmed = url.trim().to_string();
+    let lower = trimmed.to_ascii_lowercase();
+    let allowed = trimmed.starts_with("https://github.com/Shadow0004/ClipRoom/releases/download/")
+        && lower.ends_with(".exe");
+    if !allowed
+        || trimmed.len() > 512
+        || trimmed.chars().any(|c| {
+            c.is_whitespace()
+                || c.is_control()
+                || matches!(c, '&' | '|' | ';' | '<' | '>' | '^' | '"' | '\'' | '$' | '`')
+        })
+    {
+        return Err("Blocked invalid or untrusted installer URL".into());
+    }
+
+    let raw_name = trimmed.rsplit('/').next().unwrap_or("ClipRoom-setup.exe");
+    let mut safe_name = sanitize_filename(raw_name);
+    if !safe_name.to_ascii_lowercase().ends_with(".exe") {
+        safe_name.push_str(".exe");
+    }
+
+    let dest = tokio::task::spawn_blocking(move || -> Result<std::path::PathBuf, String> {
+        use std::io::Read;
+        let dir = std::env::temp_dir().join("ClipRoomUpdate");
+        std::fs::create_dir_all(&dir).map_err(|e| format!("Cannot create temp folder: {e}"))?;
+        let dest = dir.join(&safe_name);
+        let _ = std::fs::remove_file(&dest);
+
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            let dest_str = dest.to_string_lossy().to_string();
+
+            let curl_ok = std::process::Command::new("curl.exe")
+                .args([
+                    "-fL",
+                    "--connect-timeout",
+                    "15",
+                    "--max-time",
+                    "180",
+                    "-A",
+                    "ClipRoom-Updater",
+                    "-o",
+                    &dest_str,
+                    &trimmed,
+                ])
+                .creation_flags(CREATE_NO_WINDOW)
+                .status()
+                .map(|s| s.success())
+                .unwrap_or(false);
+
+            if !curl_ok {
+                let ps_ok = std::process::Command::new("powershell.exe")
+                    .args([
+                        "-NoProfile",
+                        "-NonInteractive",
+                        "-WindowStyle",
+                        "Hidden",
+                        "-Command",
+                        "[Net.ServicePointManager]::SecurityProtocol=[Net.SecurityProtocolType]::Tls12; Invoke-WebRequest -Uri $env:CR_URL -OutFile $env:CR_OUT -UseBasicParsing",
+                    ])
+                    .env("CR_URL", &trimmed)
+                    .env("CR_OUT", &dest_str)
+                    .creation_flags(CREATE_NO_WINDOW)
+                    .status()
+                    .map(|s| s.success())
+                    .unwrap_or(false);
+
+                if !ps_ok {
+                    return Err("Download failed — check your internet connection.".into());
+                }
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            return Err("In-app .exe installer is only supported on Windows.".into());
+        }
+
+        let meta = std::fs::metadata(&dest).map_err(|e| format!("Downloaded file missing: {e}"))?;
+        if meta.len() < 100_000 {
+            let _ = std::fs::remove_file(&dest);
+            return Err("Downloaded installer looks incomplete.".into());
+        }
+        let mut f = std::fs::File::open(&dest).map_err(|e| format!("Cannot verify installer: {e}"))?;
+        let mut magic = [0u8; 2];
+        f.read_exact(&mut magic).map_err(|e| format!("Cannot read installer header: {e}"))?;
+        if &magic != b"MZ" {
+            let _ = std::fs::remove_file(&dest);
+            return Err("Downloaded file is not a valid Windows executable.".into());
+        }
+
+        std::process::Command::new(&dest)
+            .spawn()
+            .map_err(|e| format!("Failed to start installer: {e}"))?;
+
+        Ok(dest)
+    })
+    .await
+    .map_err(|e| format!("Update task failed: {e}"))??;
+
+    let _ = dest;
+    // Exit ClipRoom shortly after spawning NSIS so cliproom.exe is unlocked for overwrite
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        app.exit(0);
+    });
+    Ok(())
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
@@ -763,7 +1055,8 @@ pub fn run() {
             get_default_save_dir,
             save_file_chunk,
             open_save_dir,
-            open_external_url
+            open_external_url,
+            download_and_install_update
         ])
         .run(tauri::generate_context!())
         .expect("error while running ClipRoom");

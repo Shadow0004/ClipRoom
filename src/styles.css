@@ -454,8 +454,8 @@ label.fmeta input[type="checkbox"] {
 
 .b.me {
     align-self: flex-end;
-    background: #064e3b;
-    border-color: #0d6b4f;
+    background: var(--me-bg, #064e3b);
+    border-color: var(--me-line, #0d6b4f);
     border-radius: 16px 16px 4px 16px
 }
 
@@ -872,4 +872,102 @@ label.fmeta input[type="checkbox"] {
     display: flex;
     gap: 8px;
     align-items: stretch;
+}
+
+body.theme-wallpaper {
+    background-image: linear-gradient(rgba(0, 0, 0, var(--wp-dim, 0.62)), rgba(0, 0, 0, var(--wp-dim, 0.62))), var(--wp-img, none);
+    background-size: cover;
+    background-position: center;
+    background-attachment: fixed;
+}
+
+body.theme-translucent {
+    background: radial-gradient(circle at top left, rgba(16, 185, 129, 0.14), transparent 48%), var(--bg);
+}
+
+body.theme-translucent .card,
+body.theme-translucent .side,
+body.theme-translucent .comp,
+body.theme-translucent .egg-card,
+body.theme-translucent .b:not(.sys):not(.me),
+body.theme-wallpaper .card,
+body.theme-wallpaper .side,
+body.theme-wallpaper .comp,
+body.theme-wallpaper .egg-card {
+    backdrop-filter: blur(14px);
+    -webkit-backdrop-filter: blur(14px);
+}
+
+.settings-card {
+    max-height: 86vh;
+    overflow-y: auto;
+}
+
+.theme-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+}
+
+.swatch-row {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+}
+
+.swatch {
+    width: 24px;
+    height: 24px;
+    border-radius: 50%;
+    border: 2px solid var(--line);
+    padding: 0;
+}
+
+.swatch.on {
+    border-color: #fff;
+    box-shadow: 0 0 0 2px var(--em);
+}
+
+.color-pick {
+    width: 28px;
+    height: 24px;
+    border: 1px solid var(--line);
+    border-radius: 6px;
+    background: none;
+    padding: 0;
+    cursor: pointer;
+}
+
+.self-name-row {
+    display: flex !important;
+    align-items: center;
+    gap: 6px;
+}
+
+.rename-btn {
+    background: none;
+    border: 0;
+    padding: 0 3px;
+    font-size: 12px;
+    opacity: .65;
+}
+
+.rename-btn:hover {
+    opacity: 1;
+}
+
+.rename-row {
+    display: flex;
+    align-items: center;
+    gap: 4px;
+}
+
+.rename-in {
+    width: 112px;
+    background: #000;
+    border: 1px solid var(--em);
+    border-radius: 6px;
+    padding: 2px 6px;
+    font-size: 13px;
 }

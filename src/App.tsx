@@ -186,7 +186,7 @@ function pickTagline(exclude?: string): string {
   return next;
 }
 
-const APP_VERSION = "0.5.6";
+const APP_VERSION = "0.5.7";
 const GITHUB_REPO = "Shadow0004/ClipRoom";
 const UPDATE_API_URL = `https://api.github.com/repos/${GITHUB_REPO}/releases/latest`;
 const RELEASES_PAGE_URL = `https://github.com/${GITHUB_REPO}/releases/latest`;
@@ -1221,7 +1221,6 @@ export default function App() {
     const ok = await share(payloadText, secret);
     if (ok) {
       setDraft('');
-      setSecret(false);
     }
   }
 
@@ -2396,9 +2395,6 @@ export default function App() {
               History
             </button>
           )}
-          <button className="btn ghost" title="Theme, Sensitive Timer & App Settings" onClick={() => setShowSettings(true)}>
-            ⚙️
-          </button>
           <button className="btn ghost" title="Clear local messages" onClick={clearStream}>
             Clear
           </button>
@@ -2638,7 +2634,6 @@ export default function App() {
           </div>
         </div>
       )}
-      {settingsModal}
       {toast && (
         <div className="toast" style={undoItem ? { pointerEvents: 'auto' } : undefined}>
           {toast}

@@ -1,0 +1,109 @@
+diff --git a/package-lock.json b/package-lock.json
+index 12355d2..1ccb00e 100644
+--- a/package-lock.json
++++ b/package-lock.json
+@@ -1,12 +1,12 @@
+ {
+   "name": "cliproom",
+-  "version": "0.5.6",
++  "version": "0.5.7",
+   "lockfileVersion": 3,
+   "requires": true,
+   "packages": {
+     "": {
+       "name": "cliproom",
+-      "version": "0.5.6",
++      "version": "0.5.7",
+       "dependencies": {
+         "@tauri-apps/api": "^2.1.0",
+         "@tauri-apps/plugin-clipboard-manager": "^2.1.0",
+diff --git a/package.json b/package.json
+index d4323ca..0db6af6 100644
+--- a/package.json
++++ b/package.json
+@@ -1,7 +1,7 @@
+ {
+   "name": "cliproom",
+   "private": true,
+-  "version": "0.5.6",
++  "version": "0.5.7",
+   "type": "module",
+   "scripts": {
+     "dev": "vite",
+diff --git a/src-tauri/Cargo.lock b/src-tauri/Cargo.lock
+index 63694f7..4d7b861 100644
+--- a/src-tauri/Cargo.lock
++++ b/src-tauri/Cargo.lock
+@@ -374,7 +374,7 @@ dependencies = [
+ 
+ [[package]]
+ name = "cliproom"
+-version = "0.5.6"
++version = "0.5.7"
+ dependencies = [
+  "futures-util",
+  "rand",
+diff --git a/src-tauri/Cargo.toml b/src-tauri/Cargo.toml
+index 7288adc..da60ced 100644
+--- a/src-tauri/Cargo.toml
++++ b/src-tauri/Cargo.toml
+@@ -1,6 +1,6 @@
+ [package]
+ name = "cliproom"
+-version = "0.5.6"
++version = "0.5.7"
+ edition = "2021"
+ 
+ [lib]
+diff --git a/src-tauri/tauri.conf.json b/src-tauri/tauri.conf.json
+index 53fc46d..bf7be16 100644
+--- a/src-tauri/tauri.conf.json
++++ b/src-tauri/tauri.conf.json
+@@ -1,7 +1,7 @@
+ {
+   "$schema": "https://schema.tauri.app/config/2",
+   "productName": "ClipRoom",
+-  "version": "0.5.6",
++  "version": "0.5.7",
+   "identifier": "app.cliproom.desktop",
+   "build": {
+     "beforeDevCommand": "npm run dev",
+diff --git a/src/App.tsx b/src/App.tsx
+index 0264b87..b9a6f11 100644
+--- a/src/App.tsx
++++ b/src/App.tsx
+@@ -186,7 +186,7 @@ function pickTagline(exclude?: string): string {
+   return next;
+ }
+ 
+-const APP_VERSION = "0.5.6";
++const APP_VERSION = "0.5.7";
+ const GITHUB_REPO = "Shadow0004/ClipRoom";
+ const UPDATE_API_URL = `https://api.github.com/repos/${GITHUB_REPO}/releases/latest`;
+ const RELEASES_PAGE_URL = `https://github.com/${GITHUB_REPO}/releases/latest`;
+@@ -1221,7 +1221,6 @@ export default function App() {
+     const ok = await share(payloadText, secret);
+     if (ok) {
+       setDraft('');
+-      setSecret(false);
+     }
+   }
+ 
+@@ -2396,9 +2395,6 @@ export default function App() {
+               History
+             </button>
+           )}
+-          <button className="btn ghost" title="Theme, Sensitive Timer & App Settings" onClick={() => setShowSettings(true)}>
+-            ⚙️
+-          </button>
+           <button className="btn ghost" title="Clear local messages" onClick={clearStream}>
+             Clear
+           </button>
+@@ -2638,7 +2634,6 @@ export default function App() {
+           </div>
+         </div>
+       )}
+-      {settingsModal}
+       {toast && (
+         <div className="toast" style={undoItem ? { pointerEvents: 'auto' } : undefined}>
+           {toast}

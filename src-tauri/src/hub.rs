@@ -29,6 +29,7 @@ use tokio_tungstenite::{
     },
 };
 
+pub const PROTOCOL_VERSION: u32 = 2;
 pub const MAX_FILE_BYTES: u64 = 64 * 1024 * 1024 * 1024; // 64 GB protocol ceiling; real limit is free disk space
 const MAX_TEXT_BYTES: usize = 2 * 1024 * 1024; // 2 MB max text/control message
 const MAX_BIN_FRAME_BYTES: usize = 128 * 1024 + 16; // 128 KB max binary chunk + 16-byte fileId header
@@ -40,6 +41,7 @@ const MAX_HISTORY: usize = 50;
 struct Peer {
     name: String,
     web: bool,
+    mobile: bool,
     is_host: bool, // connected from this PC (loopback): only the host may close/clear the room
     ctl: mpsc::UnboundedSender<Message>,
     bulk: mpsc::Sender<Message>,
@@ -67,6 +69,7 @@ struct Hub {
     fails: HashMap<IpAddr, (u32, u64)>,
     last_transfer_ms: Arc<AtomicU64>,
     peer_count: Arc<AtomicUsize>,
+    seq: u64,
     history: VecDeque<Value>,
     owners: HashMap<String, (String, String)>, // msgId/fileId -> (sender id, target id): who may delete what
     owner_order: VecDeque<String>,
@@ -139,6 +142,7 @@ impl Hub {
                     "name": p.name,
                     "pingMs": p.ema.round(),
                     "web": p.web,
+                    "mobile": p.mobile,
                     "signal": signal(p)
                 })
             })
@@ -232,6 +236,7 @@ pub async fn run(
         fails: HashMap::new(),
         last_transfer_ms,
         peer_count,
+        seq: 0,
         history: VecDeque::with_capacity(MAX_HISTORY),
         owners: HashMap::new(),
         owner_order: VecDeque::new(),
@@ -278,11 +283,36 @@ const GUEST_HTML: &str = include_str!("../web/guest.html");
 
 /// Plain HTTP GET on the same port serves the browser client, so a phone needs no app:
 /// join the Wi-Fi, open http://<host-ip>:8765 (or scan the host QR code).
-async fn serve_http(mut s: TcpStream, head: &str) {
+async fn serve_http(mut s: TcpStream, head: &str, hub: &Shared) {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     let mut sink = [0u8; 4096];
     let _ = s.read(&mut sink).await;
     let path = head.split_whitespace().nth(1).unwrap_or("/");
+    if path == "/api/room-info" || path.starts_with("/api/room-info?") || path == "/api/health" {
+        let (peer_count, latest_seq) = {
+            let h = hub.lock().unwrap_or_else(|e| e.into_inner());
+            (h.peers.len(), h.seq)
+        };
+        let body = json!({
+            "app": "ClipRoom",
+            "version": env!("CARGO_PKG_VERSION"),
+            "protocolVersion": PROTOCOL_VERSION,
+            "peerCount": peer_count,
+            "maxPeers": MAX_PEERS,
+            "latestSeq": latest_seq,
+            "wsPort": 8765,
+            "udpDiscoveryPort": 8766,
+            "requiresPin": true
+        })
+        .to_string();
+        let resp = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json; charset=utf-8\r\nContent-Length: {}\r\nAccess-Control-Allow-Origin: *\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        let _ = s.write_all(resp.as_bytes()).await;
+        let _ = s.shutdown().await;
+        return;
+    }
     let ok = path == "/" || path.starts_with("/?") || path == "/index.html";
     let (status, body) = if ok { ("200 OK", GUEST_HTML) } else { ("404 Not Found", "Not found") };
     let resp = format!(
@@ -322,7 +352,7 @@ async fn conn(hub: Shared, s: TcpStream, ip: IpAddr, mut stop: watch::Receiver<b
     };
     let head = String::from_utf8_lossy(&peek[..n]).to_ascii_lowercase();
     if head.starts_with("get ") && !head.contains("upgrade: websocket") {
-        serve_http(s, &head).await;
+        serve_http(s, &head, &hub).await;
         return;
     }
     let check_origin = |req: &Request, resp: Response| -> Result<Response, ErrorResponse> {
@@ -387,6 +417,7 @@ async fn conn(hub: Shared, s: TcpStream, ip: IpAddr, mut stop: watch::Receiver<b
                 Peer {
                     name,
                     web: v["client"] == "web",
+                    mobile: v["client"] == "mobile",
                     is_host: ip.is_loopback(),
                     ctl: ctl_tx,
                     bulk: bulk_tx,
@@ -412,12 +443,34 @@ async fn conn(hub: Shared, s: TcpStream, ip: IpAddr, mut stop: watch::Receiver<b
         }
     };
 
-    let _ = w.send(txt(json!({"type": "AUTH_OK", "peerId": id}))).await;
+    let since_seq = v["sinceSeq"].as_u64().unwrap_or(0);
+    let latest_seq = hub.lock().unwrap_or_else(|e| e.into_inner()).seq;
+    let _ = w
+        .send(txt(json!({
+            "type": "AUTH_OK",
+            "peerId": id,
+            "protocolVersion": PROTOCOL_VERSION,
+            "latestSeq": latest_seq,
+            "capabilities": {
+                "resume": true,
+                "multiFile": true,
+                "maxChunkBytes": 128 * 1024,
+                "maxFileBytes": MAX_FILE_BYTES
+            }
+        })))
+        .await;
     {
         let h = hub.lock().unwrap_or_else(|e| e.into_inner());
         if !h.history.is_empty() {
-            let items: Vec<Value> = h.history.iter().cloned().collect();
-            h.send(&id, txt(json!({"type": "HISTORY", "items": items})));
+            let items: Vec<Value> = h
+                .history
+                .iter()
+                .filter(|it| since_seq == 0 || it["seq"].as_u64().unwrap_or(0) > since_seq)
+                .cloned()
+                .collect();
+            if !items.is_empty() {
+                h.send(&id, txt(json!({"type": "HISTORY", "items": items, "latestSeq": h.seq})));
+            }
         }
         h.roster();
     }
@@ -499,6 +552,8 @@ fn on_text(hub: &Shared, id: &str, t: &str) {
                 h.remember_owner(&mid, id, &target);
             }
             if target == "ALL" {
+                h.seq = h.seq.saturating_add(1);
+                v["seq"] = json!(h.seq);
                 // Sensitive snippets are never kept for late joiners
                 if v["isSecret"] != true {
                     h.push_history(v.clone());
@@ -660,8 +715,14 @@ fn on_text(hub: &Shared, id: &str, t: &str) {
             }
         }
         "GET_HISTORY" => {
-            let items: Vec<Value> = h.history.iter().cloned().collect();
-            h.send(id, txt(json!({"type": "HISTORY", "items": items, "manual": true})));
+            let since_seq = v["sinceSeq"].as_u64().unwrap_or(0);
+            let items: Vec<Value> = h
+                .history
+                .iter()
+                .filter(|it| since_seq == 0 || it["seq"].as_u64().unwrap_or(0) > since_seq)
+                .cloned()
+                .collect();
+            h.send(id, txt(json!({"type": "HISTORY", "items": items, "manual": true, "latestSeq": h.seq})));
         }
         "CLEAR_HISTORY" => {
             if !h.peers.get(id).map(|p| p.is_host).unwrap_or(false) {

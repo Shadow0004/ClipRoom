@@ -8,7 +8,19 @@ import { nextLocaleSlot, getLocaleLabel } from './localePack';
 import { readText, writeText, clear } from '@tauri-apps/plugin-clipboard-manager';
 
 type Sig = 'High' | 'Mid' | 'Low';
-type Peer = { id: string; name: string; pingMs: number; signal: Sig; web?: boolean };
+type Peer = { id: string; name: string; pingMs: number; signal: Sig; web?: boolean; mobile?: boolean };
+type NetworkDiagnostics = {
+  lanIp: string | null;
+  broadcastAddrs: string[];
+  currentWifi: string | null;
+  mobileHotspotActive: boolean;
+  wifiDirectActive: boolean;
+  bleAvailable: boolean;
+  bleStatus: string;
+  hubActive: boolean;
+  wsPort: number;
+  udpDiscoveryPort: number;
+};
 type FileInfo = {
   name: string;
   size: number;
@@ -157,7 +169,7 @@ async function decryptText(key: CryptoKey, ivB64: string, ctB64: string): Promis
   return new TextDecoder().decode(ptBuf);
 }
 
-const APP_VERSION = "0.5.9";
+const APP_VERSION = "0.6.0";
 const GITHUB_REPO = "Shadow0004/ClipRoom";
 const UPDATE_API_URL = `https://api.github.com/repos/${GITHUB_REPO}/releases/latest`;
 const RELEASES_PAGE_URL = `https://github.com/${GITHUB_REPO}/releases/latest`;
@@ -211,7 +223,16 @@ export default function App() {
   const [showPasteMeta, setShowPasteMeta] = useState(false);
   const [pasteMetaIn, setPasteMetaIn] = useState('');
   const [showQr, setShowQr] = useState(false);
-  const [qrTab, setQrTab] = useState<'wifi' | 'room' | 'lan'>('wifi');
+  const [qrTab, setQrTab] = useState<'wifi' | 'app' | 'room' | 'lan'>('app');
+  const [qrUri, setQrUri] = useState('');
+  const [fileQueue, setFileQueue] = useState<File[]>([]);
+  const fileQueueR = useRef<File[]>([]);
+  const drainingQueueR = useRef(false);
+  const [lightboxImg, setLightboxImg] = useState<{ key: string; url: string; name: string } | null>(null);
+  const [showDiag, setShowDiag] = useState(false);
+  const [diagData, setDiagData] = useState<NetworkDiagnostics | null>(null);
+  const [diagBusy, setDiagBusy] = useState(false);
+  const lastSeqR = useRef(0);
   const [qrSvg, setQrSvg] = useState('');
   const [rooms, setRooms] = useState<DiscoveredRoom[]>([]);
   const [scanning, setScanning] = useState(false);
@@ -411,21 +432,38 @@ export default function App() {
   useEffect(() => {
     if (!showQr || !radio) {
       setQrSvg('');
+      setQrUri('');
       return;
     }
     let payload = '';
     if (qrTab === 'wifi') {
       const esc = (v: string) => v.replace(/([\\;,:"])/g, '\\$1');
       payload = `WIFI:T:WPA;S:${esc(radio.ssid)};P:${esc(radio.passphrase)};;`;
+    } else if (qrTab === 'app') {
+      const primary = radio.lanIp || radio.ip;
+      const params = new URLSearchParams({
+        v: '2',
+        host: primary,
+        port: '8765',
+        room: radio.roomId || '',
+        pin,
+      });
+      if (radio.lanIp && radio.ip && radio.lanIp !== radio.ip) params.set('alt', radio.ip);
+      if (radio.wifiBurstActive && radio.ssid) {
+        params.set('ssid', radio.ssid);
+        if (radio.passphrase) params.set('pass', radio.passphrase);
+      }
+      payload = `cliproom://join?${params.toString()}`;
     } else if (qrTab === 'lan' && radio.lanIp) {
       payload = `http://${radio.lanIp}:8765/?pin=${pin}`;
     } else {
       payload = `http://${radio.ip}:8765/?pin=${pin}`;
     }
+    setQrUri(payload);
     QRCode.toString(payload, { type: 'svg', margin: 2, width: 220, color: { dark: '#000000', light: '#ffffff' } })
       .then((svg) => setQrSvg(svg))
       .catch(() => setQrSvg(''));
-  }, [showQr, qrTab, radio?.ssid, radio?.passphrase, radio?.ip, radio?.lanIp, pin]);
+  }, [showQr, qrTab, radio?.ssid, radio?.passphrase, radio?.ip, radio?.lanIp, radio?.roomId, radio?.wifiBurstActive, pin]);
 
   // Poll host radio telemetry every 1s to show live BLE Standby vs Wi-Fi status
   useEffect(() => {
@@ -590,7 +628,13 @@ export default function App() {
       }
     } else if (m.type === 'HISTORY') {
       let loaded = 0;
+      if (typeof m.latestSeq === 'number' && m.latestSeq > lastSeqR.current) {
+        lastSeqR.current = m.latestSeq;
+      }
       for (const it of (m.items ?? []) as any[]) {
+        if (typeof it.seq === 'number' && it.seq > lastSeqR.current) {
+          lastSeqR.current = it.seq;
+        }
         const k: string | undefined = it.msgId || it.fileId;
         if (k && seenMsgIds.current.has(k)) continue;
         if (k) seenMsgIds.current.add(k);
@@ -623,6 +667,9 @@ export default function App() {
       if (loaded > 0) flash(`Loaded ${loaded} past item${loaded === 1 ? '' : 's'}`);
       else if (m.manual) flash('History is up to date');
     } else if (m.type === 'CLIPBOARD_MSG') {
+      if (typeof m.seq === 'number' && m.seq > lastSeqR.current) {
+        lastSeqR.current = m.seq;
+      }
       if (m.msgId) seenMsgIds.current.add(m.msgId);
       let text: string = m.text ?? '';
       let enc = false;
@@ -794,7 +841,7 @@ export default function App() {
           fail(new Error('Connection cancelled'));
           return;
         }
-        s.send(JSON.stringify({ type: 'AUTH_JOIN', roomCode: code, peerId: '', displayName: nameR.current }));
+        s.send(JSON.stringify({ type: 'AUTH_JOIN', roomCode: code, peerId: '', displayName: nameR.current, protocolVersion: 2, sinceSeq: lastSeqR.current }));
       };
       s.onerror = () => {
         if (!ok) fail(new Error(`Cannot reach host at ${host}:8765`));
@@ -831,6 +878,9 @@ export default function App() {
             done = true;
             window.clearTimeout(timer);
             me.current = m.peerId;
+            if (typeof m.latestSeq === 'number' && m.latestSeq > lastSeqR.current && lastSeqR.current === 0) {
+              lastSeqR.current = m.latestSeq;
+            }
             ws.current = s;
             setConnState('connected');
             res();
@@ -849,6 +899,7 @@ export default function App() {
 
   async function enter(code: string, host: boolean, note?: string) {
     reconnectAbort.current = false;
+    lastSeqR.current = 0;
     roomKeyR.current = await deriveRoomKey(code);
     setPin(code);
     setIsHost(host);
@@ -1193,6 +1244,123 @@ export default function App() {
     if (ok) {
       setDraft('');
     }
+  }
+
+  async function runDiagnostics() {
+    setShowDiag(true);
+    setDiagBusy(true);
+    try {
+      const res = await invoke<NetworkDiagnostics>('get_network_diagnostics');
+      setDiagData(res);
+    } catch (e) {
+      flash(`Diagnostics failed: ${e instanceof Error ? e.message : String(e)}`);
+    } finally {
+      setDiagBusy(false);
+    }
+  }
+
+  async function extractDroppedFiles(dt: DataTransfer): Promise<File[]> {
+    const items = Array.from(dt.items ?? []);
+    const readEntry = (entry: any): Promise<File[]> =>
+      new Promise((resolve) => {
+        if (!entry) return resolve([]);
+        if (entry.isFile) {
+          entry.file(
+            (file: File) => resolve([file]),
+            () => resolve([])
+          );
+        } else if (entry.isDirectory) {
+          const reader = entry.createReader();
+          const out: File[] = [];
+          const readBatch = () => {
+            reader.readEntries(
+              async (entries: any[]) => {
+                if (!entries.length) return resolve(out);
+                for (const sub of entries) {
+                  out.push(...(await readEntry(sub)));
+                }
+                readBatch();
+              },
+              () => resolve(out)
+            );
+          };
+          readBatch();
+        } else {
+          resolve([]);
+        }
+      });
+
+    if (items.some((it) => typeof (it as any).webkitGetAsEntry === 'function')) {
+      const collected: File[] = [];
+      for (const it of items) {
+        const entry = (it as any).webkitGetAsEntry?.();
+        if (entry) collected.push(...(await readEntry(entry)));
+      }
+      if (collected.length) return collected;
+    }
+    return Array.from(dt.files ?? []);
+  }
+
+  function enqueueFiles(files: File[]) {
+    if (!files.length) return;
+    fileQueueR.current = [...fileQueueR.current, ...files];
+    setFileQueue([...fileQueueR.current]);
+    if (!drainingQueueR.current) {
+      void drainFileQueue();
+    }
+  }
+
+  function removeQueuedFile(index: number) {
+    fileQueueR.current = fileQueueR.current.filter((_, i) => i !== index);
+    setFileQueue([...fileQueueR.current]);
+  }
+
+  function clearFileQueue() {
+    fileQueueR.current = [];
+    setFileQueue([]);
+  }
+
+  async function drainFileQueue() {
+    if (drainingQueueR.current) return;
+    drainingQueueR.current = true;
+    try {
+      while (fileQueueR.current.length > 0) {
+        const next = fileQueueR.current[0];
+        fileQueueR.current = fileQueueR.current.slice(1);
+        setFileQueue([...fileQueueR.current]);
+        await sendFile(next);
+      }
+    } finally {
+      drainingQueueR.current = false;
+    }
+  }
+
+  function renderRichText(text: string) {
+    const isCode = text.includes('\n');
+    const urlRe = /(https?:\/\/[^\s<>"']+)/g;
+    const parts = text.split(urlRe);
+    return (
+      <div className={isCode ? 'msg-body msg-code' : 'msg-body'}>
+        {parts.map((part, idx) =>
+          part.startsWith('http://') || part.startsWith('https://') ? (
+            <button
+              key={idx}
+              type="button"
+              className="msg-link"
+              title={`Open ${part}`}
+              onClick={(e) => {
+                e.stopPropagation();
+                openUpdateLink(part);
+              }}
+            >
+              {part}
+            </button>
+          ) : (
+            <span key={idx}>{part}</span>
+          )
+        )}
+      </div>
+    );
   }
 
   async function sendFile(f: File) {
@@ -1850,17 +2018,95 @@ export default function App() {
     </div>
   ) : null;
 
+  const diagModal = showDiag ? (
+    <div className="modal-backdrop" onClick={() => setShowDiag(false)}>
+      <div className="modal-panel settings-card" onClick={(e) => e.stopPropagation()}>
+        <div className="modal-eyebrow mono">NETWORK DIAGNOSTICS · v{APP_VERSION}</div>
+        <h3 style={{ margin: '0 0 4px' }}>Connection Health</h3>
+        {diagBusy && !diagData ? (
+          <div className="fmeta">Probing Wi-Fi, LAN, BLE, and ports…</div>
+        ) : diagData ? (
+          <div className="diag-list">
+            <div className="diag-row">
+              <span>Current Wi-Fi</span>
+              <span className={'diag-pill ' + (diagData.currentWifi ? 'ok' : 'warn')}>
+                {diagData.currentWifi ?? 'Not connected'}
+              </span>
+            </div>
+            <div className="diag-row">
+              <span>LAN IPv4</span>
+              <span className={'diag-pill mono ' + (diagData.lanIp ? 'ok' : 'warn')}>
+                {diagData.lanIp ?? 'None detected'}
+              </span>
+            </div>
+            <div className="diag-row">
+              <span>Subnet Broadcasts</span>
+              <span className="diag-pill mono ok">{diagData.broadcastAddrs.join(', ')}</span>
+            </div>
+            <div className="diag-row">
+              <span>Wi-Fi Direct Soft-AP</span>
+              <span className={'diag-pill ' + (diagData.wifiDirectActive ? 'ok' : 'muted')}>
+                {diagData.wifiDirectActive ? 'Active' : 'Standby'}
+              </span>
+            </div>
+            <div className="diag-row">
+              <span>Windows Mobile Hotspot</span>
+              <span className={'diag-pill ' + (diagData.mobileHotspotActive ? 'err' : 'ok')}>
+                {diagData.mobileHotspotActive ? 'ON (blocks Wi-Fi Direct)' : 'Off (no conflict)'}
+              </span>
+            </div>
+            <div className="diag-row">
+              <span>Bluetooth LE Radio</span>
+              <span className={'diag-pill ' + (diagData.bleAvailable ? 'ok' : 'warn')}>
+                {diagData.bleAvailable ? diagData.bleStatus : 'Unavailable'}
+              </span>
+            </div>
+            <div className="diag-row">
+              <span>Hub & Discovery Ports</span>
+              <span className={'diag-pill mono ' + (diagData.hubActive ? 'ok' : 'muted')}>
+                TCP {diagData.wsPort} {diagData.hubActive ? 'Listening' : 'Idle'} · UDP {diagData.udpDiscoveryPort}
+              </span>
+            </div>
+            {diagData.mobileHotspotActive && (
+              <div className="err" style={{ marginTop: 4 }}>
+                Turn off Windows Mobile Hotspot if you want ClipRoom Wi-Fi Direct Soft-AP mode to start cleanly.
+              </div>
+            )}
+          </div>
+        ) : null}
+        <div className="modal-actions" style={{ justifyContent: 'space-between' }}>
+          <button type="button" className="btn ghost" disabled={diagBusy} onClick={() => void runDiagnostics()}>
+            {diagBusy ? 'Checking…' : 'Re-check'}
+          </button>
+          <button type="button" className="btn" onClick={() => setShowDiag(false)}>
+            Close
+          </button>
+        </div>
+      </div>
+    </div>
+  ) : null;
+
   if (screen === 'lobby') {
     return (
       <div className="lobby">
-        <button
-          type="button"
-          className="gear-btn"
-          title="Storage & App Settings"
-          onClick={() => setShowSettings(true)}
-        >
-          ⚙️
-        </button>
+        <div className="lobby-top-actions">
+          <button
+            type="button"
+            className="gear-btn diag-btn"
+            title="Network & Connection Diagnostics"
+            onClick={() => void runDiagnostics()}
+          >
+            🩺
+          </button>
+          <button
+            type="button"
+            className="gear-btn"
+            title="Storage & App Settings"
+            onClick={() => setShowSettings(true)}
+          >
+            ⚙️
+          </button>
+        </div>
         <h1>ClipRoom</h1>
         <p className="sub">{heroCopy}</p>
         <div className="card">
@@ -2104,6 +2350,7 @@ export default function App() {
           </button>
         </footer>
         {settingsModal}
+        {diagModal}
         {updateInfo && !updateDismissed && (
           <div className="update-pop" role="status" aria-live="polite">
             <div className="update-pop-head">
@@ -2253,13 +2500,23 @@ export default function App() {
                   </button>
                 )}
                 <button
+                  className={'mini-btn' + (showQr && qrTab === 'app' ? ' em' : '')}
+                  title="QR deep link (cliproom://) for the ClipRoom Mobile App"
+                  onClick={() => {
+                    if (showQr && qrTab === 'app') setShowQr(false);
+                    else { setQrTab('app'); setShowQr(true); }
+                  }}
+                >
+                  Mobile App QR
+                </button>
+                <button
                   className={'mini-btn' + (showQr && (qrTab === 'room' || qrTab === 'lan') ? ' em' : '')}
                   onClick={() => {
                     if (showQr && (qrTab === 'room' || qrTab === 'lan')) setShowQr(false);
                     else { setQrTab(radio.wifiBurstActive ? 'room' : radio.lanIp ? 'lan' : 'room'); setShowQr(true); }
                   }}
                 >
-                  Room URL QR
+                  Browser QR
                 </button>
                 <button
                   className="mini-btn"
@@ -2410,11 +2667,11 @@ export default function App() {
           setDrop(true);
         }}
         onDragLeave={() => setDrop(false)}
-        onDrop={(e) => {
+        onDrop={async (e) => {
           e.preventDefault();
           setDrop(false);
-          const f = e.dataTransfer.files[0];
-          if (f) sendFile(f);
+          const files = await extractDroppedFiles(e.dataTransfer);
+          if (files.length) enqueueFiles(files);
         }}
       >
         <div className="head">
@@ -2447,6 +2704,9 @@ export default function App() {
               History
             </button>
           )}
+          <button className="btn ghost" title="Network & Connection Diagnostics" onClick={() => void runDiagnostics()}>
+            Net Check
+          </button>
           <button className="btn ghost" title="Clear local messages" onClick={clearStream}>
             Clear
           </button>
@@ -2477,6 +2737,19 @@ export default function App() {
                 <div className="who">
                   {m.me ? `You → ${nameOf(m.to)}` : `${m.from} → ${m.to === 'ALL' ? 'Everyone' : 'You'}`} · {m.t}
                   {m.enc && ' · E2EE'}
+                  {m.text && (
+                    <button
+                      type="button"
+                      className="copy-mini-btn"
+                      title="Copy text"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        void copySecretAware(m.text!, m.secret, m.ttlSecs);
+                      }}
+                    >
+                      Copy
+                    </button>
+                  )}
                   {m.me && (
                     <button
                       type="button"
@@ -2497,12 +2770,21 @@ export default function App() {
                     {m.expiresAt ? Math.max(0, Math.ceil((m.expiresAt - nowTick) / 1000)) : (m.ttlSecs ?? secretTtl)}s
                   </div>
                 )}
-                {m.text}
+                {m.text && renderRichText(m.text)}
                 {m.file && (
                   <>
                     <b>{m.file.name}</b>
                     {m.file.isImage && m.file.url && m.file.ok !== false && (
-                      <img className="img-preview" src={m.file.url} alt={m.file.name} />
+                      <img
+                        className="img-preview zoomable"
+                        src={m.file.url}
+                        alt={m.file.name}
+                        title="Click to zoom"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          setLightboxImg({ key: m.key, url: m.file!.url!, name: m.file!.name });
+                        }}
+                      />
                     )}
                     <div className="bar">
                       <span style={{ width: m.file.pct + '%' }} />
@@ -2559,6 +2841,32 @@ export default function App() {
           <div ref={endRef} />
         </div>
 
+        {fileQueue.length > 0 && (
+          <div className="queue-bar">
+            <div className="queue-head">
+              <span>Queued transfers ({fileQueue.length})</span>
+              <button type="button" className="inline-act" onClick={clearFileQueue}>
+                Clear queue
+              </button>
+            </div>
+            <div className="queue-items">
+              {fileQueue.map((qf, idx) => (
+                <span key={`${qf.name}-${qf.size}-${idx}`} className="queue-chip">
+                  <span className="queue-name">{qf.name}</span>
+                  <span className="mono" style={{ opacity: 0.7 }}>{fmt(qf.size)}</span>
+                  <button
+                    type="button"
+                    className="queue-rm"
+                    title="Remove from queue"
+                    onClick={() => removeQueuedFile(idx)}
+                  >
+                    ×
+                  </button>
+                </span>
+              ))}
+            </div>
+          </div>
+        )}
         <div className="comp">
           <div className="tgt">
             {target === 'ALL' ? (
@@ -2578,10 +2886,11 @@ export default function App() {
             <input
               ref={fileIn}
               type="file"
+              multiple
               hidden
               onChange={(e) => {
-                const f = e.target.files?.[0];
-                if (f) sendFile(f);
+                const files = Array.from(e.target.files ?? []);
+                if (files.length) enqueueFiles(files);
                 e.target.value = '';
               }}
             />
@@ -2617,28 +2926,45 @@ export default function App() {
         <div className="modal-backdrop" onClick={() => setShowQr(false)}>
           <div className="modal-panel qr-card" onClick={(e) => e.stopPropagation()}>
             <div className="modal-eyebrow mono">
-              {qrTab === 'wifi' ? `CONNECT WI-FI · ${radio.ssid}` : `OPEN ROOM URL · PIN ${pin}`}
+              {qrTab === 'wifi'
+                ? `CONNECT WI-FI · ${radio.ssid}`
+                : qrTab === 'app'
+                  ? `MOBILE APP DEEP LINK · PIN ${pin}`
+                  : `BROWSER FALLBACK · PIN ${pin}`}
             </div>
             <div className="qr-box" dangerouslySetInnerHTML={{ __html: qrSvg }} />
             <div className="fmeta">
               {qrTab === 'wifi'
-                ? `Scan with your phone camera to join ${radio.ssid}, then open Room URL QR.`
-                : qrTab === 'lan'
-                  ? `Same router Wi-Fi: opens http://${radio.lanIp}:8765 with PIN ${pin} pre-filled.`
-                  : `Hotspot: opens http://${radio.ip}:8765 with PIN ${pin} pre-filled.`}
+                ? `Scan with your phone camera to join ${radio.ssid}, then switch to Mobile App or Browser QR.`
+                : qrTab === 'app'
+                  ? `Scan with the ClipRoom Mobile App to join automatically via ${radio.lanIp || radio.ip}:8765 (Protocol v2).`
+                  : qrTab === 'lan'
+                    ? `Same router Wi-Fi: opens http://${radio.lanIp}:8765 with PIN ${pin} pre-filled.`
+                    : `Hotspot: opens http://${radio.ip}:8765 with PIN ${pin} pre-filled.`}
             </div>
-            {qrTab !== 'wifi' && radio.lanIp && (
-              <button
-                type="button"
-                className="mini-btn"
-                onClick={() => setQrTab(qrTab === 'room' ? 'lan' : 'room')}
-              >
-                {qrTab === 'room'
-                  ? `On same router Wi-Fi? Switch to LAN (${radio.lanIp})`
-                  : `Using ClipRoom Hotspot? Switch to ${radio.ip}`}
+            <div className="qr-switch-row">
+              <button type="button" className={'mini-btn' + (qrTab === 'app' ? ' em' : '')} onClick={() => setQrTab('app')}>
+                Mobile App
               </button>
-            )}
+              {radio.lanIp && (
+                <button type="button" className={'mini-btn' + (qrTab === 'lan' ? ' em' : '')} onClick={() => setQrTab('lan')}>
+                  Browser (LAN)
+                </button>
+              )}
+              <button type="button" className={'mini-btn' + (qrTab === 'room' ? ' em' : '')} onClick={() => setQrTab('room')}>
+                Browser (Hotspot)
+              </button>
+            </div>
             <div className="modal-actions">
+              {qrTab === 'app' && qrUri && (
+                <button
+                  type="button"
+                  className="btn ghost"
+                  onClick={() => void copySecretAware(qrUri, false)}
+                >
+                  Copy cliproom:// link
+                </button>
+              )}
               <button type="button" className="btn" onClick={() => setShowQr(false)}>
                 Close
               </button>
@@ -2646,6 +2972,38 @@ export default function App() {
           </div>
         </div>
       )}
+      {lightboxImg && (
+        <div className="modal-backdrop" onClick={() => setLightboxImg(null)}>
+          <div className="modal-panel lightbox-panel" onClick={(e) => e.stopPropagation()}>
+            <div className="modal-eyebrow mono">{lightboxImg.name}</div>
+            <img className="lightbox-img" src={lightboxImg.url} alt={lightboxImg.name} />
+            <div className="modal-actions">
+              {fileBlobs.current.has(lightboxImg.key) && (
+                <>
+                  <button
+                    type="button"
+                    className="btn ghost"
+                    onClick={() => saveReceivedFile(lightboxImg.key, lightboxImg.name)}
+                  >
+                    Save file
+                  </button>
+                  <button
+                    type="button"
+                    className="btn ghost"
+                    onClick={() => void copyImageToClipboard(lightboxImg.key)}
+                  >
+                    Copy image
+                  </button>
+                </>
+              )}
+              <button type="button" className="btn" onClick={() => setLightboxImg(null)}>
+                Close
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+      {diagModal}
       {confirmClose && (
         <div className="modal-backdrop" onClick={() => setConfirmClose(false)}>
           <div className="modal-panel" onClick={(e) => e.stopPropagation()}>

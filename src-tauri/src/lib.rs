@@ -1109,6 +1109,79 @@ async fn download_and_install_update(url: String, app: tauri::AppHandle) -> Resu
     Ok(())
 }
 
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct NetworkDiagnostics {
+    lan_ip: Option<String>,
+    broadcast_addrs: Vec<String>,
+    current_wifi: Option<String>,
+    mobile_hotspot_active: bool,
+    wifi_direct_active: bool,
+    ble_available: bool,
+    ble_status: String,
+    hub_active: bool,
+    ws_port: u16,
+    udp_discovery_port: u16,
+}
+
+#[tauri::command]
+async fn get_network_diagnostics(state: tauri::State<'_, AppState>) -> Result<NetworkDiagnostics, String> {
+    let (hub_active, wifi_direct_active) = {
+        let guard = state.room.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(active) = guard.as_ref() {
+            let wd = active.burst.lock().unwrap_or_else(|e| e.into_inner()).active;
+            (true, wd)
+        } else {
+            (false, false)
+        }
+    };
+    let (ble_available, ble_status) = {
+        let ble = state.ble.lock().unwrap_or_else(|e| e.into_inner());
+        (ble.is_available(), ble.status())
+    };
+    let (lan_ip, broadcast_addrs, current_wifi, mobile_hotspot_active) =
+        tokio::task::spawn_blocking(move || {
+            let lan = softap::detect_lan_ip();
+            let bcasts = softap::detect_lan_broadcast_addrs(LAN_DISC_PORT);
+            let wifi = softap::current_wifi_profile();
+            let hotspot_conflict = {
+                #[cfg(windows)]
+                {
+                    use std::os::windows::process::CommandExt;
+                    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+                    std::process::Command::new("ipconfig")
+                        .creation_flags(CREATE_NO_WINDOW)
+                        .output()
+                        .map(|o| {
+                            let s = String::from_utf8_lossy(&o.stdout);
+                            s.contains("192.168.137.1")
+                        })
+                        .unwrap_or(false)
+                }
+                #[cfg(not(windows))]
+                {
+                    false
+                }
+            };
+            (lan, bcasts, wifi, hotspot_conflict)
+        })
+        .await
+        .map_err(|e| format!("Diagnostics task failed: {e}"))?;
+
+    Ok(NetworkDiagnostics {
+        lan_ip,
+        broadcast_addrs,
+        current_wifi,
+        mobile_hotspot_active,
+        wifi_direct_active,
+        ble_available,
+        ble_status,
+        hub_active,
+        ws_port: 8765,
+        udp_discovery_port: LAN_DISC_PORT,
+    })
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
@@ -1145,7 +1218,8 @@ pub fn run() {
             save_file_chunk,
             open_save_dir,
             open_external_url,
-            download_and_install_update
+            download_and_install_update,
+            get_network_diagnostics
         ])
         .run(tauri::generate_context!())
         .expect("error while running ClipRoom");

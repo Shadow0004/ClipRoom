@@ -3,6 +3,8 @@ import { Sha256 } from './sha256';
 import { openSink, freeSpace, purgeStore, type Sink } from './diskstore';
 import { useEffect, useRef, useState } from 'react';
 import { invoke } from '@tauri-apps/api/core';
+import { listen } from '@tauri-apps/api/event';
+import { nextLocaleSlot, getLocaleLabel } from './localePack';
 import { readText, writeText, clear } from '@tauri-apps/plugin-clipboard-manager';
 
 type Sig = 'High' | 'Mid' | 'Low';
@@ -155,38 +157,7 @@ async function decryptText(key: CryptoKey, ivB64: string, ctB64: string): Promis
   return new TextDecoder().decode(ptBuf);
 }
 
-const TAGLINES = [
-  "Clipboard Share: Sharing is caring... unless it's your browser history.",
-  "Clipboard Share: Sharing is caring — especially 5 minutes before a deadline.",
-  "Clipboard Share: Sharing is caring, mostly because nobody carries a pendrive anymore.",
-  "Sharing is caring. Copying is engineering. Do both 100% offline.",
-  "Stop messaging yourself on WhatsApp just to move a link. Share offline.",
-  "Ctrl+C on my screen, Ctrl+V on yours. Zero Wi-Fi, maximum laziness.",
-  "My clipboard? No, OUR clipboard. No cables, no cloud, no drama.",
-  "Zero internet. Zero pendrives. Just pure, wireless copy-paste magic.",
-  "Because emailing yourself a 2-line code snippet is a cry for help.",
-  "Officially retiring your 'Saved Messages' chat since 2026.",
-  "AirDrop who? Works without selling a kidney or touching the cloud.",
-  "Transferring files faster than college Wi-Fi can load a login page.",
-  "No router, no internet, no 'bro send it on Telegram'.",
-  "Ctrl+C, Ctrl+V, and pretend you wrote it from scratch. Offline.",
-  "Saving your battery and your dignity — one offline snippet at a time.",
-  "Peer-to-peer therapy for people tired of typing URLs letter by letter.",
-  "Bluetooth takes the wheel while Wi-Fi naps. Peak lazy engineering.",
-  "Because USB cables are always plugged in upside down anyway.",
-  "Instant offline sharing. Zero cloud servers judging your variable names.",
-  "Copy here, paste there. Even when the Wi-Fi goes on vacation."
-];
-
-function pickTagline(exclude?: string): string {
-  const last = exclude ?? localStorage.getItem('cliproom_last_tagline') ?? '';
-  const pool = TAGLINES.filter((t) => t !== last);
-  const next = pool[Math.floor(Math.random() * pool.length)] ?? TAGLINES[0];
-  localStorage.setItem('cliproom_last_tagline', next);
-  return next;
-}
-
-const APP_VERSION = "0.5.8";
+const APP_VERSION = "0.5.9";
 const GITHUB_REPO = "Shadow0004/ClipRoom";
 const UPDATE_API_URL = `https://api.github.com/repos/${GITHUB_REPO}/releases/latest`;
 const RELEASES_PAGE_URL = `https://github.com/${GITHUB_REPO}/releases/latest`;
@@ -216,36 +187,10 @@ function isNewerVersion(latest: string, current: string): boolean {
 }
 const DEV_NAME = "Arijeet";
 
-const SANSKRIT_JOKES = [
-  "🤣 Chal Nikal",
-  "😂 Sach mein maan liya? Compiler nahi, pandit ji chahiye phir toh!",
-  "💀 Bhai Rust hai yeh... Sanskrit mein likhta toh abhi tak shloka debug kar raha hota.",
-  "🤣 Sapne suhane ladakpan ke... ab wapas jaa aur file bhej.",
-  "😂 NASA wale bahut khatarnak hain, par itne bhi nahi!",
-  "🤡 Bro really clicked 'Sanskrit' expecting a Vedic compiler.",
-  "💀 Error 404: Sanskrit.exe not found. Powered by pure Rust & caffeine instead.",
-  "😂 Kahan se aate hain yeh log? Chup chaap Ctrl+C, Ctrl+V kar!",
-  "🤣 Aap chronology samajhiye — pehle Rust, phir React, Sanskrit sirf hype ke liye hai.",
-  "👀 Caught in 4K! Thought you found a secret Vedas-to-Binary transpiler?",
-  "😂 Control Uday, control! Itna curious mat ban, wapas lobby jaa.",
-  "💀 Semicolon bhoolne pe toh Rust rula deta hai, Sanskrit mein toh shraap lag jata.",
-  "🤣 Humse na ho payega bhai... yeh sab Rust aur TypeScript ka chakkar hai.",
-  "😂 Bilkul ricks nahi lene ka — seedha wapas jaake apna kaam kar.",
-  "🤣 Nice try! Next update mein binary ko Morse code mein compile karenge."
-];
-
-function pickSanskritJoke(exclude?: string): string {
-  const last = exclude ?? localStorage.getItem('cliproom_last_egg') ?? '';
-  const pool = SANSKRIT_JOKES.filter((j) => j !== last);
-  const next = pool[Math.floor(Math.random() * pool.length)] ?? SANSKRIT_JOKES[0];
-  localStorage.setItem('cliproom_last_egg', next);
-  return next;
-}
-
 export default function App() {
   const [screen, setScreen] = useState<'lobby' | 'room'>('lobby');
-  const [tagline] = useState(() => pickTagline());
-  const [egg, setEgg] = useState<string | null>(null);
+  const [heroCopy] = useState(() => nextLocaleSlot('a'));
+  const [localeNote, setLocaleNote] = useState<string | null>(null);
   const [tab, setTab] = useState<'host' | 'join'>('host');
   const [rememberName, setRememberName] = useState(() => localStorage.getItem('cliproom_remember_name') === '1');
   const [name, setName] = useState(() =>
@@ -294,6 +239,7 @@ export default function App() {
   const [updateStatus, setUpdateStatus] = useState('');
   const [installingUpdate, setInstallingUpdate] = useState(false);
   const [updateInstallErr, setUpdateInstallErr] = useState('');
+  const [updateProgress, setUpdateProgress] = useState<{ downloaded: number; total: number; percent: number; stage: string } | null>(null);
   const updateCheckedOk = useRef(false);
   const [saveDir, setSaveDir] = useState(() => localStorage.getItem('cliproom_save_dir') ?? '');
   const [defaultSaveDir, setDefaultSaveDir] = useState('');
@@ -1546,14 +1492,17 @@ export default function App() {
     }
     setUpdateInstallErr('');
     setInstallingUpdate(true);
-    setUpdateStatus(`Downloading & installing v${info.version}…`);
+    setUpdateProgress({ downloaded: 0, total: 0, percent: 0, stage: 'downloading' });
+    setUpdateStatus(`Downloading v${info.version}…`);
     try {
       await invoke('download_and_install_update', { url: info.downloadUrl });
-      setUpdateStatus(`Launching v${info.version} installer…`);
+      setUpdateProgress((prev) => ({ downloaded: prev?.downloaded ?? 0, total: prev?.total ?? 0, percent: 100, stage: 'installing' }));
+      setUpdateStatus(`Installing v${info.version} — ClipRoom will restart automatically…`);
     } catch (e) {
       const msg = e instanceof Error ? e.message : String(e);
       setUpdateInstallErr(msg);
       setUpdateStatus(`Update failed: ${msg}`);
+      setUpdateProgress(null);
       setInstallingUpdate(false);
     }
   };
@@ -1568,9 +1517,22 @@ export default function App() {
       }
     };
     window.addEventListener('online', onOnline);
+    let unlistenProgress: (() => void) | null = null;
+    void listen<{ downloaded: number; total: number; percent: number; stage: string }>('update-progress', (ev) => {
+      const p = ev.payload;
+      setUpdateProgress(p);
+      if (p.stage === 'verifying') {
+        setUpdateStatus('Verifying installer…');
+      } else if (p.stage === 'installing') {
+        setUpdateStatus('Launching installer — ClipRoom will restart automatically…');
+      }
+    }).then((fn) => {
+      unlistenProgress = fn;
+    }).catch(() => {});
     return () => {
       window.clearTimeout(startTimer);
       window.removeEventListener('online', onOnline);
+      if (unlistenProgress) unlistenProgress();
     };
   }, []);
 
@@ -1621,9 +1583,9 @@ export default function App() {
   const nameOf = (id: string) => (id === 'ALL' ? 'Everyone' : peers.find((p) => p.id === id)?.name ?? 'peer');
 
   const settingsModal = showSettings ? (
-    <div className="egg-page" onClick={() => setShowSettings(false)}>
-      <div className="egg-card settings-card" onClick={(e) => e.stopPropagation()}>
-        <div className="egg-tag mono">CLIPROOM SETTINGS · v{APP_VERSION}</div>
+    <div className="modal-backdrop" onClick={() => setShowSettings(false)}>
+      <div className="modal-panel settings-card" onClick={(e) => e.stopPropagation()}>
+        <div className="modal-eyebrow mono">CLIPROOM SETTINGS · v{APP_VERSION}</div>
 
         <h3 style={{ margin: '0 0 4px' }}>Appearance &amp; Stealth Theme</h3>
         <div className="tabs">
@@ -1728,7 +1690,7 @@ export default function App() {
           </div>
         )}
 
-        <div className="egg-actions" style={{ justifyContent: 'flex-start' }}>
+        <div className="modal-actions" style={{ justifyContent: 'flex-start' }}>
           <button
             type="button"
             className="mini-btn"
@@ -1784,7 +1746,7 @@ export default function App() {
         <div className="fmeta" style={{ textAlign: 'left' }}>
           Default: <span className="mono">{defaultSaveDir || 'Downloads\\ClipRoom'}</span>
         </div>
-        <div className="egg-actions" style={{ justifyContent: 'flex-start' }}>
+        <div className="modal-actions" style={{ justifyContent: 'flex-start' }}>
           <button
             type="button"
             className="btn ghost"
@@ -1811,7 +1773,43 @@ export default function App() {
           Current version: <span className="mono">v{APP_VERSION}</span> · Automatically checks when online.
         </div>
         {updateStatus && <div className="update-status">{updateStatus}</div>}
-        <div className="egg-actions" style={{ justifyContent: 'space-between' }}>
+        {updateProgress && (
+          <div className="update-progress-wrap" role="progressbar" aria-valuemin={0} aria-valuemax={100} aria-valuenow={updateProgress.percent}>
+            <div className="update-progress-head">
+              <span>
+                {updateProgress.stage === 'verifying'
+                  ? 'Verifying installer…'
+                  : updateProgress.stage === 'installing'
+                    ? 'Starting installer…'
+                    : 'Downloading update…'}
+              </span>
+              <span className="update-progress-pct mono">{updateProgress.percent}%</span>
+            </div>
+            <input
+              type="range"
+              className="update-progress-slider"
+              min={0}
+              max={100}
+              value={updateProgress.percent}
+              readOnly
+              aria-label="Update download progress"
+              style={{
+                background: `linear-gradient(to right, var(--em) 0%, var(--em) ${updateProgress.percent}%, rgba(255,255,255,0.12) ${updateProgress.percent}%, rgba(255,255,255,0.12) 100%)`
+              }}
+            />
+            <div className="update-progress-meta mono">
+              <span>
+                {updateProgress.total > 0
+                  ? `${fmt(updateProgress.downloaded)} / ${fmt(updateProgress.total)}`
+                  : updateProgress.downloaded > 0
+                    ? `${fmt(updateProgress.downloaded)} downloaded`
+                    : 'Connecting…'}
+              </span>
+              <span>{updateProgress.percent}%</span>
+            </div>
+          </div>
+        )}
+        <div className="modal-actions" style={{ justifyContent: 'space-between' }}>
           <div style={{ display: 'flex', gap: 8 }}>
             <button
               type="button"
@@ -1864,7 +1862,7 @@ export default function App() {
           ⚙️
         </button>
         <h1>ClipRoom</h1>
-        <p className="sub">{tagline}</p>
+        <p className="sub">{heroCopy}</p>
         <div className="card">
           <input
             className="t"
@@ -2099,10 +2097,10 @@ export default function App() {
           Developed by <b>{DEV_NAME}</b>{' '}
           <button
             type="button"
-            className="egg-link"
-            onClick={() => setEgg(pickSanskritJoke())}
+            className="footer-meta-btn"
+            onClick={() => setLocaleNote(nextLocaleSlot('b'))}
           >
-            using Sanskrit
+            {getLocaleLabel(0)}
           </button>
         </footer>
         {settingsModal}
@@ -2125,9 +2123,26 @@ export default function App() {
             <div className="update-pop-title">{updateInfo.title}</div>
             <div className="update-pop-notes">
               {installingUpdate
-                ? 'Downloading installer in-app… ClipRoom will close to finish updating.'
+                ? (updateProgress
+                    ? `${updateProgress.stage === 'installing' ? 'Launching installer' : updateProgress.stage === 'verifying' ? 'Verifying installer' : 'Downloading update'}… ${updateProgress.percent}%`
+                    : 'Downloading installer in-app… ClipRoom will restart to finish updating.')
                 : 'A newer ClipRoom build is ready. Install directly without leaving the app.'}
             </div>
+            {installingUpdate && updateProgress && (
+              <input
+                type="range"
+                className="update-progress-slider"
+                min={0}
+                max={100}
+                value={updateProgress.percent}
+                readOnly
+                aria-label="Update download progress"
+                style={{
+                  marginBottom: 4,
+                  background: `linear-gradient(to right, var(--em) 0%, var(--em) ${updateProgress.percent}%, rgba(255,255,255,0.12) ${updateProgress.percent}%, rgba(255,255,255,0.12) 100%)`
+                }}
+              />
+            )}
             {updateInstallErr && <div className="err" style={{ marginTop: 0 }}>{updateInstallErr}</div>}
             <div className="update-pop-actions">
               <button
@@ -2160,18 +2175,18 @@ export default function App() {
             </div>
           </div>
         )}
-        {egg && (
-          <div className="egg-page" onClick={() => setEgg(null)}>
-            <div className="egg-card" onClick={(e) => e.stopPropagation()}>
-              <div className="egg-tag mono">SANSKRIT COMPILER v{APP_VERSION}</div>
-              <h2 className="egg-text">{egg}</h2>
-              <div className="egg-actions">
+        {localeNote && (
+          <div className="modal-backdrop" onClick={() => setLocaleNote(null)}>
+            <div className="modal-panel" onClick={(e) => e.stopPropagation()}>
+              <div className="modal-eyebrow mono">{getLocaleLabel(1)} v{APP_VERSION}</div>
+              <h2 className="modal-heading">{localeNote}</h2>
+              <div className="modal-actions">
                 <button
                   type="button"
                   className="btn"
-                  onClick={() => setEgg(null)}
+                  onClick={() => setLocaleNote(null)}
                 >
-                  Wapas Jao
+                  {getLocaleLabel(2)}
                 </button>
               </div>
             </div>
@@ -2599,9 +2614,9 @@ export default function App() {
         </div>
       </section>
       {showQr && radio && (
-        <div className="egg-page" onClick={() => setShowQr(false)}>
-          <div className="egg-card qr-card" onClick={(e) => e.stopPropagation()}>
-            <div className="egg-tag mono">
+        <div className="modal-backdrop" onClick={() => setShowQr(false)}>
+          <div className="modal-panel qr-card" onClick={(e) => e.stopPropagation()}>
+            <div className="modal-eyebrow mono">
               {qrTab === 'wifi' ? `CONNECT WI-FI · ${radio.ssid}` : `OPEN ROOM URL · PIN ${pin}`}
             </div>
             <div className="qr-box" dangerouslySetInnerHTML={{ __html: qrSvg }} />
@@ -2623,7 +2638,7 @@ export default function App() {
                   : `Using ClipRoom Hotspot? Switch to ${radio.ip}`}
               </button>
             )}
-            <div className="egg-actions">
+            <div className="modal-actions">
               <button type="button" className="btn" onClick={() => setShowQr(false)}>
                 Close
               </button>
@@ -2632,14 +2647,14 @@ export default function App() {
         </div>
       )}
       {confirmClose && (
-        <div className="egg-page" onClick={() => setConfirmClose(false)}>
-          <div className="egg-card" onClick={(e) => e.stopPropagation()}>
-            <div className="egg-tag">CONFIRM CLOSE</div>
-            <div className="egg-text" style={{ fontSize: 20 }}>Close this room?</div>
+        <div className="modal-backdrop" onClick={() => setConfirmClose(false)}>
+          <div className="modal-panel" onClick={(e) => e.stopPropagation()}>
+            <div className="modal-eyebrow">CONFIRM CLOSE</div>
+            <div className="modal-heading" style={{ fontSize: 20 }}>Close this room?</div>
             <div className="fmeta">
               All connected devices will be disconnected immediately and room history will be cleared.
             </div>
-            <div className="egg-actions">
+            <div className="modal-actions">
               <button type="button" className="btn ghost" onClick={() => setConfirmClose(false)}>
                 Cancel
               </button>
@@ -2651,16 +2666,16 @@ export default function App() {
         </div>
       )}
       {confirmClear && (
-        <div className="egg-page" onClick={() => setConfirmClear(false)}>
-          <div className="egg-card" onClick={(e) => e.stopPropagation()}>
-            <div className="egg-tag">CONFIRM CLEAR</div>
-            <div className="egg-text" style={{ fontSize: 20 }}>{isHost ? 'Clear messages for everyone?' : 'Clear local messages?'}</div>
+        <div className="modal-backdrop" onClick={() => setConfirmClear(false)}>
+          <div className="modal-panel" onClick={(e) => e.stopPropagation()}>
+            <div className="modal-eyebrow">CONFIRM CLEAR</div>
+            <div className="modal-heading" style={{ fontSize: 20 }}>{isHost ? 'Clear messages for everyone?' : 'Clear local messages?'}</div>
             <div className="fmeta">
               {isHost
                 ? 'This will permanently erase the chat stream on your PC and all connected devices, and clear room history.'
                 : 'This will clear the messages currently shown on your screen.'}
             </div>
-            <div className="egg-actions">
+            <div className="modal-actions">
               <button type="button" className="btn ghost" onClick={() => setConfirmClear(false)}>
                 Cancel
               </button>

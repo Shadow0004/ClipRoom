@@ -24,7 +24,6 @@ Stop messaging yourself on WhatsApp, emailing yourself 2-line code snippets, or 
 * **🔒 Secret Mode (30s Self-Destruct):** Sharing a password or API key? Hit the lock icon—recipients' clipboards automatically wipe themselves 30 seconds after copying (only if the secret is still on the clipboard).
 * **📦 Offline Streaming File Sharing (Disk-Backed):** Drag and drop files straight into the room. Transfers stream in 64 KB binary chunks with live progress bars, route-hijack protection, mid-transfer abort detection, and **SHA-256 verification**.
 * **📶 Live Signal Badges:** Real-time `High`, `Mid`, and `Low` connection indicators powered by 2-second latency/jitter heartbeats and BLE RSSI.
-* **🎭 Randomized Taglines:** A fresh, mildly chaotic one-liner greets you every time you open the app (click it to shuffle).
 
 ---
 

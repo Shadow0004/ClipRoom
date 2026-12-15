@@ -898,6 +898,56 @@ async fn open_external_url(url: String) -> Result<(), String> {
     .map_err(|e| format!("Open URL task failed: {e}"))?
 }
 
+#[cfg(windows)]
+fn probe_content_length(url: &str) -> u64 {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    let out = match std::process::Command::new("curl.exe")
+        .args(["-sIL", "--connect-timeout", "10", "-A", "ClipRoom-Updater", url])
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+    {
+        Ok(o) if o.status.success() => o,
+        _ => return 0,
+    };
+    let text = String::from_utf8_lossy(&out.stdout);
+    let mut len = 0u64;
+    for line in text.lines() {
+        let lower = line.trim().to_ascii_lowercase();
+        if let Some(val) = lower.strip_prefix("content-length:") {
+            if let Ok(n) = val.trim().parse::<u64>() {
+                if n > 0 {
+                    len = n;
+                }
+            }
+        }
+    }
+    len
+}
+
+fn emit_update_progress(app: &tauri::AppHandle, downloaded: u64, total: u64, stage: &str) {
+    use tauri::Emitter;
+    let percent: u8 = if stage == "verifying" || stage == "installing" {
+        100
+    } else if total > 0 {
+        ((downloaded.saturating_mul(100)) / total).min(99) as u8
+    } else if downloaded > 0 {
+        // Indeterminate fallback if Content-Length was unavailable
+        ((downloaded / 65_536).min(95)) as u8
+    } else {
+        0
+    };
+    let _ = app.emit(
+        "update-progress",
+        serde_json::json!({
+            "downloaded": downloaded,
+            "total": total,
+            "percent": percent,
+            "stage": stage
+        }),
+    );
+}
+
 #[tauri::command]
 async fn download_and_install_update(url: String, app: tauri::AppHandle) -> Result<(), String> {
     let trimmed = url.trim().to_string();
@@ -921,6 +971,7 @@ async fn download_and_install_update(url: String, app: tauri::AppHandle) -> Resu
         safe_name.push_str(".exe");
     }
 
+    let app_for_dl = app.clone();
     let dest = tokio::task::spawn_blocking(move || -> Result<std::path::PathBuf, String> {
         use std::io::Read;
         let dir = std::env::temp_dir().join("ClipRoomUpdate");
@@ -933,6 +984,23 @@ async fn download_and_install_update(url: String, app: tauri::AppHandle) -> Resu
             use std::os::windows::process::CommandExt;
             const CREATE_NO_WINDOW: u32 = 0x0800_0000;
             let dest_str = dest.to_string_lossy().to_string();
+            let dir_str = dir.to_string_lossy().to_string();
+
+            emit_update_progress(&app_for_dl, 0, 0, "downloading");
+            let total_bytes = probe_content_length(&trimmed);
+            emit_update_progress(&app_for_dl, 0, total_bytes, "downloading");
+
+            let run_and_poll = |mut child: std::process::Child| -> bool {
+                loop {
+                    let cur = std::fs::metadata(&dest).map(|m| m.len()).unwrap_or(0);
+                    emit_update_progress(&app_for_dl, cur, total_bytes, "downloading");
+                    match child.try_wait() {
+                        Ok(Some(st)) => return st.success(),
+                        Ok(None) => std::thread::sleep(Duration::from_millis(120)),
+                        Err(_) => return false,
+                    }
+                }
+            };
 
             let curl_ok = std::process::Command::new("curl.exe")
                 .args([
@@ -948,11 +1016,12 @@ async fn download_and_install_update(url: String, app: tauri::AppHandle) -> Resu
                     &trimmed,
                 ])
                 .creation_flags(CREATE_NO_WINDOW)
-                .status()
-                .map(|s| s.success())
+                .spawn()
+                .map(run_and_poll)
                 .unwrap_or(false);
 
             if !curl_ok {
+                let _ = std::fs::remove_file(&dest);
                 let ps_ok = std::process::Command::new("powershell.exe")
                     .args([
                         "-NoProfile",
@@ -965,46 +1034,76 @@ async fn download_and_install_update(url: String, app: tauri::AppHandle) -> Resu
                     .env("CR_URL", &trimmed)
                     .env("CR_OUT", &dest_str)
                     .creation_flags(CREATE_NO_WINDOW)
-                    .status()
-                    .map(|s| s.success())
+                    .spawn()
+                    .map(run_and_poll)
                     .unwrap_or(false);
 
                 if !ps_ok {
                     return Err("Download failed — check your internet connection.".into());
                 }
             }
+
+            let meta = std::fs::metadata(&dest).map_err(|e| format!("Downloaded file missing: {e}"))?;
+            let final_len = meta.len();
+            emit_update_progress(&app_for_dl, final_len, final_len, "verifying");
+            if final_len < 100_000 {
+                let _ = std::fs::remove_file(&dest);
+                return Err("Downloaded installer looks incomplete.".into());
+            }
+            let mut f = std::fs::File::open(&dest).map_err(|e| format!("Cannot verify installer: {e}"))?;
+            let mut magic = [0u8; 2];
+            f.read_exact(&mut magic).map_err(|e| format!("Cannot read installer header: {e}"))?;
+            if &magic != b"MZ" {
+                let _ = std::fs::remove_file(&dest);
+                return Err("Downloaded file is not a valid Windows executable.".into());
+            }
+            drop(f);
+
+            emit_update_progress(&app_for_dl, final_len, final_len, "installing");
+
+            // Launch NSIS passively (/P /R /UPDATE) from TEMP after ClipRoom exits,
+            // moving aside any stale uninstall.exe so NSIS updates cleanly in-place
+            // without triggering "NSIS Error: Error launching installer / Unable to uninstall".
+            let cur_pid = std::process::id().to_string();
+            let ps_script = concat!(
+                "Wait-Process -Id ([int]$env:CR_PID) -Timeout 10 -ErrorAction SilentlyContinue; ",
+                "Start-Sleep -Milliseconds 350; ",
+                "$u = Join-Path $env:LOCALAPPDATA 'ClipRoom\\uninstall.exe'; ",
+                "if (Test-Path $u) { Remove-Item ($u + '.old') -Force -ErrorAction SilentlyContinue; Rename-Item $u ($u + '.old') -Force -ErrorAction SilentlyContinue }; ",
+                "Start-Process -FilePath $env:CR_INST -ArgumentList '/P','/R','/UPDATE' -WorkingDirectory $env:CR_DIR"
+            );
+            std::process::Command::new("powershell.exe")
+                .args([
+                    "-NoProfile",
+                    "-NonInteractive",
+                    "-WindowStyle",
+                    "Hidden",
+                    "-Command",
+                    ps_script,
+                ])
+                .current_dir(&dir)
+                .env("CR_PID", &cur_pid)
+                .env("CR_INST", &dest_str)
+                .env("CR_DIR", &dir_str)
+                .creation_flags(CREATE_NO_WINDOW)
+                .spawn()
+                .map_err(|e| format!("Failed to start installer: {e}"))?;
+
+            Ok(dest)
         }
         #[cfg(not(windows))]
         {
-            return Err("In-app .exe installer is only supported on Windows.".into());
+            let _ = (&dir, &dest, &app_for_dl);
+            Err("In-app .exe installer is only supported on Windows.".into())
         }
-
-        let meta = std::fs::metadata(&dest).map_err(|e| format!("Downloaded file missing: {e}"))?;
-        if meta.len() < 100_000 {
-            let _ = std::fs::remove_file(&dest);
-            return Err("Downloaded installer looks incomplete.".into());
-        }
-        let mut f = std::fs::File::open(&dest).map_err(|e| format!("Cannot verify installer: {e}"))?;
-        let mut magic = [0u8; 2];
-        f.read_exact(&mut magic).map_err(|e| format!("Cannot read installer header: {e}"))?;
-        if &magic != b"MZ" {
-            let _ = std::fs::remove_file(&dest);
-            return Err("Downloaded file is not a valid Windows executable.".into());
-        }
-
-        std::process::Command::new(&dest)
-            .spawn()
-            .map_err(|e| format!("Failed to start installer: {e}"))?;
-
-        Ok(dest)
     })
     .await
     .map_err(|e| format!("Update task failed: {e}"))??;
 
     let _ = dest;
-    // Exit ClipRoom shortly after spawning NSIS so cliproom.exe is unlocked for overwrite
+    // Exit ClipRoom shortly after spawning the detached updater helper so cliproom.exe is unlocked
     tokio::spawn(async move {
-        tokio::time::sleep(Duration::from_millis(500)).await;
+        tokio::time::sleep(Duration::from_millis(300)).await;
         app.exit(0);
     });
     Ok(())

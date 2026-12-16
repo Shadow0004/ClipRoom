@@ -169,7 +169,7 @@ async function decryptText(key: CryptoKey, ivB64: string, ctB64: string): Promis
   return new TextDecoder().decode(ptBuf);
 }
 
-const APP_VERSION = "0.6.0";
+const APP_VERSION = "0.6.1";
 const GITHUB_REPO = "Shadow0004/ClipRoom";
 const UPDATE_API_URL = `https://api.github.com/repos/${GITHUB_REPO}/releases/latest`;
 const RELEASES_PAGE_URL = `https://github.com/${GITHUB_REPO}/releases/latest`;

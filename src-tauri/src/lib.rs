@@ -1144,7 +1144,9 @@ async fn get_network_diagnostics(state: tauri::State<'_, AppState>) -> Result<Ne
             let lan = softap::detect_lan_ip();
             let bcasts = softap::detect_lan_broadcast_addrs(LAN_DISC_PORT);
             let wifi = softap::current_wifi_profile();
-            let hotspot_conflict = {
+            let hotspot_conflict = if wifi_direct_active {
+                false
+            } else {
                 #[cfg(windows)]
                 {
                     use std::os::windows::process::CommandExt;

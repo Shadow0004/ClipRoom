@@ -11,8 +11,12 @@ type Sig = 'High' | 'Mid' | 'Low';
 type Peer = { id: string; name: string; pingMs: number; signal: Sig; web?: boolean; mobile?: boolean };
 type NetworkDiagnostics = {
   lanIp: string | null;
+  p2pIp: string | null;
   broadcastAddrs: string[];
   currentWifi: string | null;
+  wifiAdapterCount: number;
+  dualInterfaceReady: boolean;
+  wifiDirectSupported: boolean;
   mobileHotspotActive: boolean;
   wifiDirectActive: boolean;
   bleAvailable: boolean;
@@ -169,7 +173,7 @@ async function decryptText(key: CryptoKey, ivB64: string, ctB64: string): Promis
   return new TextDecoder().decode(ptBuf);
 }
 
-const APP_VERSION = "0.6.3";
+const APP_VERSION = "0.6.4";
 const GITHUB_REPO = "Shadow0004/ClipRoom";
 const UPDATE_API_URL = `https://api.github.com/repos/${GITHUB_REPO}/releases/latest`;
 const RELEASES_PAGE_URL = `https://github.com/${GITHUB_REPO}/releases/latest`;
@@ -584,7 +588,10 @@ export default function App() {
           f.file = await f.sink.finish();
         } catch {
           inc.current.delete(id);
-          patch(id, { ok: false, err: 'Disk write failed (is the disk full?)' });
+          patch(id, { ok: false, err: 'Disk finalization failed (is the disk full?)' });
+          if (ws.current?.readyState === WebSocket.OPEN && f.from) {
+            ws.current.send(JSON.stringify({ type: 'FILE_REJECT', fileId: id, targetId: f.from, reason: 'Disk finalization failed on recipient' }));
+          }
           return;
         }
         finishIncoming(id, f);
@@ -698,7 +705,7 @@ export default function App() {
         enc,
       });
       if (autoR.current && text && !text.startsWith('[Unable to decrypt')) {
-        copySecretAware(text, m.isSecret).catch(() => { });
+        copySecretAware(text, m.isSecret, msgTtl).catch(() => { });
       }
     } else if (m.type === 'FILE_OFFER') {
       if (m.fileSize > MAX_FILE_BYTES) return;
@@ -886,6 +893,9 @@ export default function App() {
             ws.current = s;
             setConnState('connected');
             res();
+            if (fileQueueR.current.length > 0 && !drainingQueueR.current) {
+              void drainFileQueue();
+            }
             return;
           }
           if (m.type === 'AUTH_FAIL') {
@@ -1018,8 +1028,14 @@ export default function App() {
       setHostIp(chosenIp);
       if (lanM?.[1]) {
         setDiscoveredLanIp(lanM[1]);
-        setSkip(true);
       }
+      foundAny = true;
+    }
+    const ssidM = text.match(/ClipRoom-([0-9a-f]{4})-([0-9a-f]{4})/i);
+    if (ssidM) {
+      setRoomIdIn(ssidM[1].toUpperCase());
+      setNonceIn(ssidM[2].toUpperCase());
+      setSkip(false);
       foundAny = true;
     }
     const ridM = text.match(/room\s*id\s*[:=]\s*([0-9a-f]{4})/i);
@@ -1139,6 +1155,8 @@ export default function App() {
         await invoke('leave_wifi');
       } catch { }
     }
+    fileQueueR.current = [];
+    setFileQueue([]);
     inc.current.forEach((f) => f.sink.abort());
     inc.current.clear();
     fileBlobs.current.clear();
@@ -1341,8 +1359,11 @@ export default function App() {
   async function drainFileQueue() {
     if (drainingQueueR.current) return;
     drainingQueueR.current = true;
+    const startGen = connGen.current;
     try {
       while (fileQueueR.current.length > 0) {
+        if (connGen.current !== startGen || screenR.current !== 'room') break;
+        if (ws.current?.readyState !== WebSocket.OPEN) break;
         const next = fileQueueR.current[0];
         fileQueueR.current = fileQueueR.current.slice(1);
         setFileQueue([...fileQueueR.current]);
@@ -2052,9 +2073,23 @@ export default function App() {
               </span>
             </div>
             <div className="diag-row">
-              <span>LAN IPv4</span>
+              <span>Internet / LAN IPv4</span>
               <span className={'diag-pill mono ' + (diagData.lanIp ? 'ok' : 'warn')}>
                 {diagData.lanIp ?? 'None detected'}
+              </span>
+            </div>
+            <div className="diag-row">
+              <span>ClipRoom P2P Interface</span>
+              <span className={'diag-pill mono ' + (diagData.p2pIp ? 'ok' : 'muted')}>
+                {diagData.p2pIp ?? 'Standby'}
+              </span>
+            </div>
+            <div className="diag-row">
+              <span>Dual-Interface Wi-Fi</span>
+              <span className={'diag-pill ' + (diagData.dualInterfaceReady ? 'ok' : 'muted')}>
+                {diagData.dualInterfaceReady
+                  ? `Ready (${diagData.wifiAdapterCount} adapters · keeps internet)`
+                  : `Single adapter (${diagData.wifiAdapterCount})`}
               </span>
             </div>
             <div className="diag-row">

@@ -73,17 +73,25 @@ export async function openSink(id: string): Promise<Sink> {
       },
     };
   } catch {
+    const MAX_MEMORY_BYTES = 256 * 1024 * 1024; // 256 MB cap when OPFS is unavailable
     let blob = new Blob([]);
     let pend: Uint8Array[] = [];
     let pb = 0;
+    let total = 0;
     return {
       async write(u) {
+        total += u.length;
+        if (total > MAX_MEMORY_BYTES) {
+          pend = [];
+          blob = new Blob([]);
+          throw new Error('File exceeds 256 MB in-memory fallback limit (OPFS unavailable)');
+        }
         pend.push(u.slice());
         pb += u.length;
         if (pb >= 8 << 20) { blob = new Blob([blob, ...pend] as BlobPart[]); pend = []; pb = 0; }
       },
       async finish() { return new Blob([blob, ...pend] as BlobPart[]); },
-      async abort() { pend = []; blob = new Blob([]); },
+      async abort() { pend = []; pb = 0; total = 0; blob = new Blob([]); },
     };
   }
 }

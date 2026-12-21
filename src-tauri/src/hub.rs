@@ -171,21 +171,26 @@ impl Hub {
         // Clean up any completed routes where this peer was the sender
         self.routes.retain(|_, r| r.sender_id != sender_id);
 
-        // Also remove this peer from any active routes where they were a recipient
-        let mut emptied: Vec<(String, String)> = Vec::new();
+        // Also remove this peer from any active routes where they were an unacknowledged recipient
+        // and notify the sender so group transfers never hang waiting for a disconnected peer's ACK.
+        let mut dropped_routes: Vec<(String, String, bool)> = Vec::new();
         for (fid, r) in self.routes.iter_mut() {
-            if r.recipients.remove(sender_id) && !r.completed && r.recipients.is_empty() {
-                emptied.push((fid.clone(), r.sender_id.clone()));
+            if r.recipients.remove(sender_id) && !r.acked_by.contains(sender_id) {
+                let all_gone = r.recipients.is_empty();
+                dropped_routes.push((fid.clone(), r.sender_id.clone(), all_gone));
             }
         }
-        for (fid, owner_id) in emptied {
-            self.routes.remove(&fid);
+        for (fid, owner_id, all_gone) in dropped_routes {
+            if all_gone {
+                self.routes.remove(&fid);
+            }
             self.send(
                 &owner_id,
                 txt(json!({
-                    "type": "FILE_ABORT",
+                    "type": "FILE_REJECT",
                     "fileId": fid,
-                    "reason": "Recipient disconnected during transfer"
+                    "allRejected": all_gone,
+                    "reason": "A recipient disconnected during transfer"
                 })),
             );
         }
@@ -828,33 +833,13 @@ async fn on_bin(hub: &Shared, id: &str, b: Vec<u8>) {
             .collect()
     };
 
-    // Fast path: non-blocking try_send to all ready recipients so fast peers never wait on a slow one.
+    // Fail-fast non-blocking delivery so a single slow recipient never stalls the sender's reader loop
+    // or inflates latency for other peers in the room.
     let m = Message::Binary(b);
-    let mut slow_targets: Vec<(String, mpsc::Sender<Message>)> = Vec::new();
     let mut dropped: Vec<String> = Vec::new();
     for (rid, tx) in targets {
-        match tx.try_send(m.clone()) {
-            Ok(()) => {}
-            Err(mpsc::error::TrySendError::Full(_)) => slow_targets.push((rid, tx)),
-            Err(mpsc::error::TrySendError::Closed(_)) => dropped.push(rid),
-        }
-    }
-
-    // Slow path: wait concurrently with a bounded 2s timeout; if still wedged, drop ONLY that slow recipient.
-    if !slow_targets.is_empty() {
-        let futs = slow_targets.into_iter().map(|(rid, tx)| {
-            let msg = m.clone();
-            async move {
-                match tokio::time::timeout(Duration::from_secs(2), tx.send(msg)).await {
-                    Ok(Ok(())) => None,
-                    _ => Some(rid),
-                }
-            }
-        });
-        for res in futures_util::future::join_all(futs).await {
-            if let Some(rid) = res {
-                dropped.push(rid);
-            }
+        if tx.try_send(m.clone()).is_err() {
+            dropped.push(rid);
         }
     }
 
@@ -889,5 +874,86 @@ async fn on_bin(hub: &Shared, id: &str, b: Vec<u8>) {
                 })),
             );
         }
+    }
+}
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio_tungstenite::connect_async;
+
+    #[tokio::test]
+    async fn disconnected_group_recipient_notifies_sender() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (stop_tx, stop_rx) = watch::channel(false);
+        let last_ms = Arc::new(AtomicU64::new(0));
+        let peers = Arc::new(AtomicUsize::new(0));
+        tokio::spawn(async move {
+            run(listener, "Q4W8R2".into(), last_ms, peers, stop_rx).await;
+        });
+
+        let join = |name: &'static str| async move {
+            let (mut ws, _) = connect_async(format!("ws://127.0.0.1:{port}")).await.unwrap();
+            ws.send(Message::Text(
+                json!({"type": "AUTH_JOIN", "roomCode": "Q4W8R2", "displayName": name, "protocolVersion": 2})
+                    .to_string(),
+            ))
+            .await
+            .unwrap();
+            let _ = ws.next().await; // AUTH_OK
+            ws
+        };
+
+        let mut ws_a = join("Alice").await;
+        let mut ws_b = join("Bob").await;
+        let ws_c = join("Charlie").await;
+
+        let fid = "0123456789abcdef0123456789abcdef";
+        ws_a.send(Message::Text(
+            json!({
+                "type": "FILE_OFFER",
+                "fileId": fid,
+                "targetId": "ALL",
+                "fileName": "notes.pdf",
+                "fileSize": 1024
+            })
+            .to_string(),
+        ))
+        .await
+        .unwrap();
+
+        let mut saw_offer = false;
+        for _ in 0..8 {
+            if let Ok(Some(Ok(Message::Text(t)))) =
+                tokio::time::timeout(Duration::from_secs(1), ws_b.next()).await
+            {
+                let v: Value = serde_json::from_str(&t).unwrap();
+                if v["type"] == "FILE_OFFER" && v["fileId"] == fid {
+                    saw_offer = true;
+                    break;
+                }
+            }
+        }
+        assert!(saw_offer, "Bob should receive FILE_OFFER");
+
+        drop(ws_c);
+
+        let mut saw_reject = false;
+        for _ in 0..10 {
+            if let Ok(Some(Ok(Message::Text(t)))) =
+                tokio::time::timeout(Duration::from_secs(1), ws_a.next()).await
+            {
+                let v: Value = serde_json::from_str(&t).unwrap();
+                if v["type"] == "FILE_REJECT" && v["fileId"] == fid {
+                    assert_eq!(v["allRejected"], false);
+                    saw_reject = true;
+                    break;
+                }
+            }
+        }
+        assert!(saw_reject, "Alice should be notified when Charlie disconnects");
+        let _ = stop_tx.send(true);
     }
 }

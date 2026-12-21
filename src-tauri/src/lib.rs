@@ -18,6 +18,7 @@ struct AppState {
     room: Mutex<Option<ActiveRoom>>,
     ble: Arc<Mutex<ble::BleControlRadio>>,
     guest_wifi: Arc<Mutex<Option<softap::GuestWifiSession>>>,
+    active_save_paths: Arc<Mutex<std::collections::HashSet<std::path::PathBuf>>>,
 }
 
 impl Default for AppState {
@@ -26,6 +27,7 @@ impl Default for AppState {
             room: Mutex::new(None),
             ble: Arc::new(Mutex::new(ble::BleControlRadio::inactive())),
             guest_wifi: Arc::new(Mutex::new(None)),
+            active_save_paths: Arc::new(Mutex::new(std::collections::HashSet::new())),
         }
     }
 }
@@ -770,17 +772,27 @@ fn get_default_save_dir() -> String {
 
 #[tauri::command]
 async fn save_file_chunk(
+    state: tauri::State<'_, AppState>,
     file_name: String,
     target_dir: Option<String>,
     chunk: Vec<u8>,
     append: bool,
     resolved_path: Option<String>,
 ) -> Result<String, String> {
+    let allowed_paths = state.active_save_paths.clone();
     tokio::task::spawn_blocking(move || {
         use std::io::Write;
         let path = if append {
             let p = resolved_path.ok_or("Missing resolved path for append")?;
-            std::path::PathBuf::from(p)
+            let pb = std::path::PathBuf::from(p);
+            let authorized = allowed_paths
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .contains(&pb);
+            if !authorized {
+                return Err("Blocked unauthorized append path".into());
+            }
+            pb
         } else {
             let dir = resolve_save_dir(target_dir.as_deref());
             std::fs::create_dir_all(&dir).map_err(|e| format!("Cannot create folder: {e}"))?;
@@ -803,6 +815,13 @@ async fn save_file_chunk(
                         break;
                     }
                 }
+            }
+            {
+                let mut set = allowed_paths.lock().unwrap_or_else(|e| e.into_inner());
+                if set.len() > 256 {
+                    set.clear();
+                }
+                set.insert(candidate.clone());
             }
             candidate
         };
@@ -1059,6 +1078,60 @@ async fn download_and_install_update(url: String, app: tauri::AppHandle) -> Resu
             }
             drop(f);
 
+            // Verify downloaded installer SHA-256 against the release's SHA256SUMS.txt
+            if let Some((base_url, _)) = trimmed.rsplit_once('/') {
+                let sums_url = format!("{base_url}/SHA256SUMS.txt");
+                let sums_out = std::process::Command::new("curl.exe")
+                    .args([
+                        "-fsL",
+                        "--connect-timeout",
+                        "10",
+                        "--max-time",
+                        "20",
+                        "-A",
+                        "ClipRoom-Updater",
+                        &sums_url,
+                    ])
+                    .creation_flags(CREATE_NO_WINDOW)
+                    .output()
+                    .ok()
+                    .filter(|o| o.status.success())
+                    .map(|o| String::from_utf8_lossy(&o.stdout).to_string());
+
+                if let Some(sums_text) = sums_out {
+                    let target_lower = safe_name.to_ascii_lowercase();
+                    let expected_hash = sums_text.lines().find_map(|line| {
+                        let mut parts = line.split_whitespace();
+                        let hash = parts.next()?;
+                        let fname = parts.next()?.trim_start_matches('*').to_ascii_lowercase();
+                        if hash.len() == 64 && hash.chars().all(|c| c.is_ascii_hexdigit()) && fname == target_lower {
+                            Some(hash.to_ascii_lowercase())
+                        } else {
+                            None
+                        }
+                    });
+                    if let Some(expected) = expected_hash {
+                        use sha2::{Digest, Sha256};
+                        let mut hf = std::fs::File::open(&dest)
+                            .map_err(|e| format!("Cannot hash installer: {e}"))?;
+                        let mut hasher = Sha256::new();
+                        let mut buf = [0u8; 65_536];
+                        loop {
+                            let n = hf.read(&mut buf).map_err(|e| format!("Hash read failed: {e}"))?;
+                            if n == 0 {
+                                break;
+                            }
+                            hasher.update(&buf[..n]);
+                        }
+                        let actual: String = hasher.finalize().iter().map(|b| format!("{b:02x}")).collect();
+                        if actual != expected {
+                            let _ = std::fs::remove_file(&dest);
+                            return Err("Installer SHA-256 verification failed — update aborted.".into());
+                        }
+                    }
+                }
+            }
+
             emit_update_progress(&app_for_dl, final_len, final_len, "installing");
 
             // Launch NSIS passively (/P /R /UPDATE) from TEMP after ClipRoom exits,
@@ -1113,8 +1186,12 @@ async fn download_and_install_update(url: String, app: tauri::AppHandle) -> Resu
 #[serde(rename_all = "camelCase")]
 struct NetworkDiagnostics {
     lan_ip: Option<String>,
+    p2p_ip: Option<String>,
     broadcast_addrs: Vec<String>,
     current_wifi: Option<String>,
+    wifi_adapter_count: usize,
+    dual_interface_ready: bool,
+    wifi_direct_supported: bool,
     mobile_hotspot_active: bool,
     wifi_direct_active: bool,
     ble_available: bool,
@@ -1139,41 +1216,34 @@ async fn get_network_diagnostics(state: tauri::State<'_, AppState>) -> Result<Ne
         let ble = state.ble.lock().unwrap_or_else(|e| e.into_inner());
         (ble.is_available(), ble.status())
     };
-    let (lan_ip, broadcast_addrs, current_wifi, mobile_hotspot_active) =
+    let (lan_ip, p2p_ip, broadcast_addrs, current_wifi, wifi_adapter_count, dual_interface_ready, wifi_direct_supported, mobile_hotspot_active) =
         tokio::task::spawn_blocking(move || {
             let lan = softap::detect_lan_ip();
+            let p2p = softap::detect_p2p_interface_ip();
             let bcasts = softap::detect_lan_broadcast_addrs(LAN_DISC_PORT);
-            let wifi = softap::current_wifi_profile();
+            let ifaces = softap::list_wifi_interfaces();
+            let adapter_count = ifaces.len();
+            let (_, dual_ready) = softap::select_guest_wifi_interface(&ifaces);
+            let wd_supported = softap::check_wifi_direct_support();
+            let wifi = softap::active_wifi_ssid();
             let hotspot_conflict = if wifi_direct_active {
                 false
             } else {
-                #[cfg(windows)]
-                {
-                    use std::os::windows::process::CommandExt;
-                    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-                    std::process::Command::new("ipconfig")
-                        .creation_flags(CREATE_NO_WINDOW)
-                        .output()
-                        .map(|o| {
-                            let s = String::from_utf8_lossy(&o.stdout);
-                            s.contains("192.168.137.1")
-                        })
-                        .unwrap_or(false)
-                }
-                #[cfg(not(windows))]
-                {
-                    false
-                }
+                p2p.as_deref() == Some("192.168.137.1")
             };
-            (lan, bcasts, wifi, hotspot_conflict)
+            (lan, p2p, bcasts, wifi, adapter_count, dual_ready, wd_supported, hotspot_conflict)
         })
         .await
         .map_err(|e| format!("Diagnostics task failed: {e}"))?;
 
     Ok(NetworkDiagnostics {
         lan_ip,
+        p2p_ip,
         broadcast_addrs,
         current_wifi,
+        wifi_adapter_count,
+        dual_interface_ready,
+        wifi_direct_supported,
         mobile_hotspot_active,
         wifi_direct_active,
         ble_available,

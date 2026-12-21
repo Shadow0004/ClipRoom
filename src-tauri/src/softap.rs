@@ -9,6 +9,76 @@ use sha2::{Digest, Sha256};
 pub struct GuestWifiSession {
     pub created_profile: String,
     pub previous_profile: Option<String>,
+    pub interface_name: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WifiInterfaceInfo {
+    pub name: String,
+    pub state: String,
+    pub ssid: Option<String>,
+    pub profile: Option<String>,
+}
+
+pub fn parse_wifi_interfaces(raw: &str) -> Vec<WifiInterfaceInfo> {
+    let mut out = Vec::new();
+    let mut cur: Option<WifiInterfaceInfo> = None;
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if let Some((k, v)) = trimmed.split_once(':') {
+            let key = k.trim();
+            let val = v.trim();
+            if key.eq_ignore_ascii_case("Name") && !val.is_empty() {
+                if let Some(prev) = cur.take() {
+                    out.push(prev);
+                }
+                cur = Some(WifiInterfaceInfo {
+                    name: val.to_string(),
+                    state: String::new(),
+                    ssid: None,
+                    profile: None,
+                });
+            } else if let Some(ref mut info) = cur {
+                if key.eq_ignore_ascii_case("State") {
+                    info.state = val.to_ascii_lowercase();
+                } else if key.eq_ignore_ascii_case("SSID") && !val.is_empty() {
+                    info.ssid = Some(val.to_string());
+                } else if key.eq_ignore_ascii_case("Profile") && !val.is_empty() {
+                    info.profile = Some(val.to_string());
+                }
+            }
+        }
+    }
+    if let Some(last) = cur {
+        out.push(last);
+    }
+    out
+}
+
+/// Choose the best Wi-Fi interface for ClipRoom guest join.
+/// Returns (interface_name, preserves_primary_internet).
+/// When 2+ Wi-Fi adapters exist, prefers an idle adapter or one already on ClipRoom-*
+/// so the user's primary internet Wi-Fi stays connected untouched.
+pub fn select_guest_wifi_interface(ifaces: &[WifiInterfaceInfo]) -> (Option<String>, bool) {
+    if ifaces.is_empty() {
+        return (None, false);
+    }
+    if ifaces.len() == 1 {
+        return (Some(ifaces[0].name.clone()), false);
+    }
+    // Prefer an interface already connected to ClipRoom-*
+    if let Some(cr) = ifaces
+        .iter()
+        .find(|i| i.ssid.as_deref().map(|s| s.starts_with("ClipRoom-")).unwrap_or(false))
+    {
+        return (Some(cr.name.clone()), true);
+    }
+    // Otherwise prefer an idle/disconnected interface so the connected internet Wi-Fi stays untouched
+    if let Some(idle) = ifaces.iter().find(|i| i.state != "connected") {
+        return (Some(idle.name.clone()), true);
+    }
+    // All adapters connected: pick the last one so the primary (first) internet adapter is least disturbed
+    (Some(ifaces[ifaces.len() - 1].name.clone()), true)
 }
 
 pub fn generate_room_id() -> String {
@@ -285,7 +355,143 @@ fn netsh() -> std::process::Command {
 }
 
 #[cfg(windows)]
+pub fn list_wifi_interfaces() -> Vec<WifiInterfaceInfo> {
+    let Ok(o) = netsh().args(["wlan", "show", "interfaces"]).output() else {
+        return vec![];
+    };
+    parse_wifi_interfaces(&String::from_utf8_lossy(&o.stdout))
+}
+
+#[cfg(not(windows))]
+pub fn list_wifi_interfaces() -> Vec<WifiInterfaceInfo> {
+    vec![]
+}
+
+#[cfg(windows)]
+pub fn detect_p2p_interface_ip() -> Option<String> {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    let out = std::process::Command::new("ipconfig")
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+        .ok()?;
+    for line in String::from_utf8_lossy(&out.stdout).lines() {
+        let t = line.trim();
+        if t.contains("IPv4") {
+            if let Some((_, val)) = t.split_once(':') {
+                let ip = val.trim().trim_end_matches("(Preferred)").trim();
+                if ip.starts_with("192.168.137.") || ip.starts_with("192.168.49.") {
+                    return Some(ip.to_string());
+                }
+            }
+        }
+    }
+    None
+}
+
+#[cfg(not(windows))]
+pub fn detect_p2p_interface_ip() -> Option<String> {
+    None
+}
+
+#[cfg(windows)]
+pub fn check_wifi_direct_support() -> bool {
+    let Ok(o) = netsh().args(["wlan", "show", "drivers"]).output() else {
+        return false;
+    };
+    let text = String::from_utf8_lossy(&o.stdout);
+    text.lines().any(|l| {
+        let low = l.to_ascii_lowercase();
+        (low.contains("hosted network supported") && low.contains("yes"))
+            || (low.contains("wi-fi direct") && low.contains("yes"))
+    })
+}
+
+#[cfg(not(windows))]
+pub fn check_wifi_direct_support() -> bool {
+    false
+}
+
+/// Ask Windows WLAN AutoConfig to perform a fresh active Wi-Fi scan via Win32 WlanScan
+/// so newly started ClipRoom-* hotspots appear immediately instead of waiting on Windows' stale cache.
+#[cfg(windows)]
+fn trigger_fresh_wifi_scan() {
+    #[repr(C)]
+    struct Guid {
+        data1: u32,
+        data2: u16,
+        data3: u16,
+        data4: [u8; 8],
+    }
+    #[repr(C)]
+    struct WlanInterfaceInfo {
+        guid: Guid,
+        desc: [u16; 256],
+        state: u32,
+    }
+    #[repr(C)]
+    struct WlanInterfaceInfoList {
+        num_items: u32,
+        index: u32,
+        items: [WlanInterfaceInfo; 1],
+    }
+    #[link(name = "wlanapi")]
+    extern "system" {
+        fn WlanOpenHandle(
+            client_version: u32,
+            reserved: *mut core::ffi::c_void,
+            negotiated_version: *mut u32,
+            client_handle: *mut *mut core::ffi::c_void,
+        ) -> u32;
+        fn WlanEnumInterfaces(
+            client_handle: *mut core::ffi::c_void,
+            reserved: *mut core::ffi::c_void,
+            interface_list: *mut *mut WlanInterfaceInfoList,
+        ) -> u32;
+        fn WlanScan(
+            client_handle: *mut core::ffi::c_void,
+            interface_guid: *const Guid,
+            dot11_ssid: *const core::ffi::c_void,
+            ie_data: *const core::ffi::c_void,
+            reserved: *mut core::ffi::c_void,
+        ) -> u32;
+        fn WlanFreeMemory(memory: *mut core::ffi::c_void);
+        fn WlanCloseHandle(
+            client_handle: *mut core::ffi::c_void,
+            reserved: *mut core::ffi::c_void,
+        ) -> u32;
+    }
+
+    unsafe {
+        let mut ver: u32 = 0;
+        let mut handle: *mut core::ffi::c_void = core::ptr::null_mut();
+        if WlanOpenHandle(2, core::ptr::null_mut(), &mut ver, &mut handle) != 0 || handle.is_null() {
+            return;
+        }
+        let mut list_ptr: *mut WlanInterfaceInfoList = core::ptr::null_mut();
+        if WlanEnumInterfaces(handle, core::ptr::null_mut(), &mut list_ptr) == 0 && !list_ptr.is_null() {
+            let count = (*list_ptr).num_items as usize;
+            let items_ptr = core::ptr::addr_of!((*list_ptr).items) as *const WlanInterfaceInfo;
+            for i in 0..count {
+                let guid = &(*items_ptr.add(i)).guid;
+                let _ = WlanScan(
+                    handle,
+                    guid,
+                    core::ptr::null(),
+                    core::ptr::null(),
+                    core::ptr::null_mut(),
+                );
+            }
+            WlanFreeMemory(list_ptr as *mut core::ffi::c_void);
+            std::thread::sleep(std::time::Duration::from_millis(900));
+        }
+        let _ = WlanCloseHandle(handle, core::ptr::null_mut());
+    }
+}
+
+#[cfg(windows)]
 pub fn scan_burst_networks() -> Vec<String> {
+    trigger_fresh_wifi_scan();
     let Ok(o) = netsh().args(["wlan", "show", "networks"]).output() else {
         return vec![];
     };
@@ -383,12 +589,21 @@ pub fn delete_profile(_name: &str) {}
 
 #[cfg(windows)]
 pub fn leave_burst_wifi(session: &GuestWifiSession) {
-    let _ = netsh().args(["wlan", "disconnect"]).output();
+    if let Some(iface) = &session.interface_name {
+        let _ = netsh()
+            .args(["wlan", "disconnect", &format!("interface={iface}")])
+            .output();
+    } else {
+        let _ = netsh().args(["wlan", "disconnect"]).output();
+    }
     delete_profile(&session.created_profile);
     if let Some(prev) = &session.previous_profile {
-        let _ = netsh()
-            .args(["wlan", "connect", &format!("name={prev}")])
-            .output();
+        let mut cmd = netsh();
+        cmd.args(["wlan", "connect", &format!("name={prev}")]);
+        if let Some(iface) = &session.interface_name {
+            cmd.arg(format!("interface={iface}"));
+        }
+        let _ = cmd.output();
     }
 }
 
@@ -441,10 +656,21 @@ pub fn join_burst_wifi(
         (clean_rid, clean_nonce)
     };
 
-    // Remember the user's normal Wi-Fi network so we can restore it on leave_wifi()
-    let previous_profile = prev_session
-        .and_then(|s| s.previous_profile.clone())
-        .or_else(current_wifi_profile);
+    // Pick a dedicated secondary Wi-Fi adapter when available so primary internet Wi-Fi stays untouched
+    let ifaces = list_wifi_interfaces();
+    let (chosen_iface, preserves_internet) = select_guest_wifi_interface(&ifaces);
+    let interface_name = prev_session
+        .and_then(|s| s.interface_name.clone())
+        .or(chosen_iface);
+
+    // Remember the user's normal Wi-Fi network ONLY if we had to reuse the primary internet adapter
+    let previous_profile = if preserves_internet {
+        None
+    } else {
+        prev_session
+            .and_then(|s| s.previous_profile.clone())
+            .or_else(current_wifi_profile)
+    };
 
     // Clean only the previous session's temporary ClipRoom profile, not unrelated profiles
     if let Some(prev) = prev_session {
@@ -459,30 +685,46 @@ pub fn join_burst_wifi(
     );
     let profile_path = std::env::temp_dir().join(format!("{ssid}.xml"));
     std::fs::write(&profile_path, xml).map_err(|e| e.to_string())?;
-    let add = netsh()
+    let mut add_cmd = netsh();
+    add_cmd
         .args(["wlan", "add", "profile"])
-        .arg(format!("filename={}", profile_path.display()))
-        .output()
-        .map_err(|e| e.to_string())?;
+        .arg(format!("filename={}", profile_path.display()));
+    if let Some(ref iface) = interface_name {
+        add_cmd.arg(format!("interface={iface}"));
+    }
+    let add = add_cmd.output().map_err(|e| e.to_string())?;
     let _ = std::fs::remove_file(&profile_path);
     if !add.status.success() {
         let out = String::from_utf8_lossy(&add.stdout).trim().to_string();
         let err = String::from_utf8_lossy(&add.stderr).trim().to_string();
         return Err(if !out.is_empty() { out } else { err });
     }
-    let conn = netsh()
-        .args(["wlan", "connect", &format!("name={ssid}")])
-        .output()
-        .map_err(|e| e.to_string())?;
+    let mut conn_cmd = netsh();
+    conn_cmd.args(["wlan", "connect", &format!("name={ssid}")]);
+    if let Some(ref iface) = interface_name {
+        conn_cmd.arg(format!("interface={iface}"));
+    }
+    let conn = conn_cmd.output().map_err(|e| e.to_string())?;
     if conn.status.success() {
-        // Poll up to 10s until Windows confirms the Wi-Fi adapter is connected to the target SSID
+        // Poll up to 10s until Windows confirms the target Wi-Fi adapter is connected to the target SSID
         let mut associated = false;
         for _ in 0..20 {
-            if let Some(cur) = active_wifi_ssid() {
-                if cur.eq_ignore_ascii_case(&ssid) {
-                    associated = true;
-                    break;
-                }
+            let cur_ifaces = list_wifi_interfaces();
+            let matched = cur_ifaces.iter().any(|i| {
+                let iface_ok = interface_name
+                    .as_deref()
+                    .map(|n| i.name.eq_ignore_ascii_case(n))
+                    .unwrap_or(true);
+                iface_ok
+                    && i.state == "connected"
+                    && i.ssid
+                        .as_deref()
+                        .map(|s| s.eq_ignore_ascii_case(&ssid))
+                        .unwrap_or(false)
+            });
+            if matched || active_wifi_ssid().map(|c| c.eq_ignore_ascii_case(&ssid)).unwrap_or(false) {
+                associated = true;
+                break;
             }
             std::thread::sleep(std::time::Duration::from_millis(500));
         }
@@ -493,7 +735,12 @@ pub fn join_burst_wifi(
         if !associated {
             delete_profile(&ssid);
             if let Some(prev) = previous_profile.as_deref() {
-                let _ = netsh().args(["wlan", "connect", &format!("name={prev}")]).output();
+                let mut rec = netsh();
+                rec.args(["wlan", "connect", &format!("name={prev}")]);
+                if let Some(ref iface) = interface_name {
+                    rec.arg(format!("interface={iface}"));
+                }
+                let _ = rec.output();
             }
             return Err(format!(
                 "Timed out associating with {ssid}. Make sure host Wi-Fi burst is active, or tick LAN mode if on the same Wi-Fi."
@@ -502,6 +749,7 @@ pub fn join_burst_wifi(
         let session = GuestWifiSession {
             created_profile: ssid.clone(),
             previous_profile,
+            interface_name,
         };
         Ok((ssid, session))
     } else {
@@ -520,4 +768,40 @@ pub fn join_burst_wifi(
     _prev_session: Option<&GuestWifiSession>,
 ) -> Result<(String, GuestWifiSession), String> {
     Err("Direct Wi-Fi profile join is Windows only. Tick 'Already on host network'.".into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_multi_adapter_netsh_and_preserves_primary_internet() {
+        let sample = r#"
+There are 2 interfaces on the system:
+
+    Name                   : Wi-Fi
+    Description            : Intel(R) Wi-Fi 6 AX201 160MHz
+    State                  : connected
+    SSID                   : College-WiFi-B
+    Profile                : College-WiFi-B
+
+    Name                   : Wi-Fi 2
+    Description            : TP-Link Wireless USB Adapter
+    State                  : disconnected
+"#;
+        let ifaces = parse_wifi_interfaces(sample);
+        assert_eq!(ifaces.len(), 2);
+        assert_eq!(ifaces[0].name, "Wi-Fi");
+        assert_eq!(ifaces[0].ssid.as_deref(), Some("College-WiFi-B"));
+        assert_eq!(ifaces[1].name, "Wi-Fi 2");
+        assert_eq!(ifaces[1].state, "disconnected");
+
+        let (chosen, preserves) = select_guest_wifi_interface(&ifaces);
+        assert_eq!(chosen.as_deref(), Some("Wi-Fi 2"));
+        assert!(preserves);
+
+        let (single, preserves_single) = select_guest_wifi_interface(&ifaces[..1]);
+        assert_eq!(single.as_deref(), Some("Wi-Fi"));
+        assert!(!preserves_single);
+    }
 }

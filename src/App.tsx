@@ -169,7 +169,7 @@ async function decryptText(key: CryptoKey, ivB64: string, ctB64: string): Promis
   return new TextDecoder().decode(ptBuf);
 }
 
-const APP_VERSION = "0.6.2";
+const APP_VERSION = "0.6.3";
 const GITHUB_REPO = "Shadow0004/ClipRoom";
 const UPDATE_API_URL = `https://api.github.com/repos/${GITHUB_REPO}/releases/latest`;
 const RELEASES_PAGE_URL = `https://github.com/${GITHUB_REPO}/releases/latest`;
@@ -420,7 +420,10 @@ export default function App() {
       toastTimer.current = null;
     }, ms);
   };
-  const add = (m: Omit<Msg, 't'>) => setMsgs((l) => [...l, { ...m, t: clock() }]);
+  const msgsR = useRef<Msg[]>([]);
+  msgsR.current = msgs;
+  const add = (m: Omit<Msg, 't'>) =>
+    setMsgs((l) => (l.some((x) => x.key === m.key) ? l : [...l, { ...m, t: clock() }]));
   const sys = (text: string) => add({ key: crypto.randomUUID(), sys: true, to: 'ALL', text });
   const patch = (key: string, f: Partial<FileInfo>) =>
     setMsgs((l) => l.map((x) => (x.key === key && x.file ? { ...x, file: { ...x.file, ...f } } : x)));
@@ -618,6 +621,7 @@ export default function App() {
     } else if (m.type === 'ROOM_CLEARED') {
       fileBlobs.current.clear();
       seenMsgIds.current.clear();
+    lastSeqR.current = 0;
       revokeAllBlobs();
       void purgeStore();
       setMsgs([{ key: crypto.randomUUID(), sys: true, to: 'ALL', t: clock(), text: `${m.by || 'Host'} cleared room messages.` }]);
@@ -636,7 +640,8 @@ export default function App() {
           lastSeqR.current = it.seq;
         }
         const k: string | undefined = it.msgId || it.fileId;
-        if (k && seenMsgIds.current.has(k)) continue;
+        if (k && !m.manual && seenMsgIds.current.has(k)) continue;
+        if (k && m.manual && msgsR.current.some((x) => x.key === k)) continue;
         if (k) seenMsgIds.current.add(k);
         if (it.type === 'CLIPBOARD_MSG') {
           let text: string = it.text ?? '';
@@ -878,9 +883,6 @@ export default function App() {
             done = true;
             window.clearTimeout(timer);
             me.current = m.peerId;
-            if (typeof m.latestSeq === 'number' && m.latestSeq > lastSeqR.current && lastSeqR.current === 0) {
-              lastSeqR.current = m.latestSeq;
-            }
             ws.current = s;
             setConnState('connected');
             res();
@@ -897,17 +899,25 @@ export default function App() {
     });
   }
 
+  async function prepareSession(code: string) {
+    seenMsgIds.current.clear();
+    lastSeqR.current = 0;
+    setMsgs([]);
+    roomKeyR.current = await deriveRoomKey(code);
+  }
+
   async function enter(code: string, host: boolean, note?: string) {
     reconnectAbort.current = false;
-    lastSeqR.current = 0;
-    roomKeyR.current = await deriveRoomKey(code);
+    if (!roomKeyR.current) {
+      roomKeyR.current = await deriveRoomKey(code);
+    }
     setPin(code);
     setIsHost(host);
     isHostR.current = host;
     setTarget('ALL');
     tgt.current = 'ALL';
     setConnState('connected');
-    setMsgs([
+    const intro: Msg[] = [
       {
         key: 's0',
         sys: true,
@@ -918,7 +928,9 @@ export default function App() {
           : `Joined room ${code}${roomKeyR.current ? ' (AES-256-GCM encrypted)' : ''}.`,
       },
       ...(note ? [{ key: 's1', sys: true, to: 'ALL', t: clock(), text: note }] : []),
-    ]);
+    ];
+    // Preserve any HISTORY frames that arrived immediately after AUTH_OK during connect()
+    setMsgs((prev) => [...intro, ...prev.filter((m) => m.key !== 's0' && m.key !== 's1')]);
     setScreen('room');
     screenR.current = 'room';
   }
@@ -955,6 +967,7 @@ export default function App() {
       });
       setRadio(tel);
       radioR.current = tel;
+      await prepareSession(tel.pin);
       await connect('127.0.0.1', tel.pin);
       await enter(
         tel.pin,
@@ -1036,6 +1049,7 @@ export default function App() {
     try {
       // Smart LAN-first check: if BLE advertised the host's LAN/hotspot IP, try it first (~1.8s)
       // so two laptops on the same Wi-Fi/mobile hotspot connect immediately without dropping Wi-Fi.
+      await prepareSession(pinIn);
       if (!skipWifi && discoveredLanIp && discoveredLanIp !== '192.168.137.1') {
         setBusy(`Trying same Wi-Fi/hotspot (${discoveredLanIp})…`);
         try {
@@ -1060,11 +1074,15 @@ export default function App() {
         setBusy(`Connected to ${joinedSsid}, opening room socket…`);
       }
       let lastErr: unknown = new Error('Could not connect');
+      // After switching to the ClipRoom Wi-Fi Direct Soft-AP, always target the Soft-AP gateway
+      // (192.168.137.1 / 192.168.49.1) rather than a stale LAN IP from the previous router.
+      const softApTargets = ['192.168.137.1', '192.168.49.1'];
       for (let i = 1; i <= 8; i++) {
-        setBusy(`Handshaking with host (${i}/8) · ${cleanHost}…`);
+        const tryHost = joinedDirectWifi ? softApTargets[(i - 1) % softApTargets.length] : cleanHost;
+        setBusy(`Handshaking with host (${i}/8) · ${tryHost}…`);
         try {
-          await connect(cleanHost, pinIn, 3000);
-          activeJoinParams.current = { host: cleanHost, code: pinIn, roomId: cleanRid, skipWifi };
+          await connect(tryHost, pinIn, 3000);
+          activeJoinParams.current = { host: tryHost, code: pinIn, roomId: cleanRid, skipWifi };
           await enter(pinIn, false);
           setBusy('');
           return;

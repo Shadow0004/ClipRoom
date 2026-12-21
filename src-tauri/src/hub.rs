@@ -627,8 +627,11 @@ fn on_text(hub: &Shared, id: &str, t: &str) {
             v["senderId"] = json!(id);
             v["senderName"] = json!(name);
             if target == "ALL" {
+                h.seq = h.seq.saturating_add(1);
+                let file_seq = h.seq;
                 h.push_history(json!({
                     "type": "HISTORY_FILE",
+                    "seq": file_seq,
                     "fileId": fid,
                     "senderId": id,
                     "senderName": name,

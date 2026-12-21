@@ -305,6 +305,48 @@ pub fn scan_burst_networks() -> Vec<String> {
     vec![]
 }
 
+/// Returns the currently connected Wi-Fi SSID/Profile (including ClipRoom-* networks).
+#[cfg(windows)]
+pub fn active_wifi_ssid() -> Option<String> {
+    let o = netsh().args(["wlan", "show", "interfaces"]).output().ok()?;
+    let mut connected = false;
+    let mut ssid: Option<String> = None;
+    let mut profile: Option<String> = None;
+    for line in String::from_utf8_lossy(&o.stdout).lines() {
+        let trimmed = line.trim_start();
+        if trimmed.starts_with("State") {
+            if let Some((_, val)) = trimmed.split_once(':') {
+                connected = val.trim().eq_ignore_ascii_case("connected");
+            }
+        } else if trimmed.starts_with("SSID") && !trimmed.starts_with("BSSID") {
+            if let Some((_, val)) = trimmed.split_once(':') {
+                let s = val.trim();
+                if !s.is_empty() {
+                    ssid = Some(s.to_string());
+                }
+            }
+        } else if trimmed.starts_with("Profile") {
+            if let Some((_, val)) = trimmed.split_once(':') {
+                let p = val.trim();
+                if !p.is_empty() {
+                    profile = Some(p.to_string());
+                }
+            }
+        }
+    }
+    if connected {
+        ssid.or(profile)
+    } else {
+        None
+    }
+}
+
+#[cfg(not(windows))]
+pub fn active_wifi_ssid() -> Option<String> {
+    None
+}
+
+/// Returns the user's normal (non-ClipRoom) Wi-Fi profile so we can restore it after leaving.
 #[cfg(windows)]
 pub fn current_wifi_profile() -> Option<String> {
     let o = netsh().args(["wlan", "show", "interfaces"]).output().ok()?;
@@ -433,16 +475,20 @@ pub fn join_burst_wifi(
         .output()
         .map_err(|e| e.to_string())?;
     if conn.status.success() {
-        // Poll up to 8s until Windows confirms the Wi-Fi adapter is associated with the target SSID
+        // Poll up to 10s until Windows confirms the Wi-Fi adapter is connected to the target SSID
         let mut associated = false;
-        for _ in 0..16 {
-            if let Some(cur) = current_wifi_profile() {
+        for _ in 0..20 {
+            if let Some(cur) = active_wifi_ssid() {
                 if cur.eq_ignore_ascii_case(&ssid) {
                     associated = true;
                     break;
                 }
             }
             std::thread::sleep(std::time::Duration::from_millis(500));
+        }
+        if associated {
+            // Brief settle pause so DHCP assigns the 192.168.137.x / 192.168.49.x address
+            std::thread::sleep(std::time::Duration::from_millis(400));
         }
         if !associated {
             delete_profile(&ssid);

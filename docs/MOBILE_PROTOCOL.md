@@ -1,6 +1,6 @@
-# ClipRoom Mobile App Bridge Protocol (v2)
+# ClipRoom Mobile App Bridge Protocol (v3)
 
-This document defines the wire contract implemented by **ClipRoom Desktop (v0.6.0+)** so a standalone native mobile app (Android / iOS / Flutter / React Native) can discover, join, reconnect, and stream files with a desktop host with zero cloud servers.
+This document defines the wire contract implemented by **ClipRoom Desktop (v0.7.0+)** so a standalone native mobile app (Android / iOS / Flutter / React Native) can discover, join, reconnect, and stream files with a desktop host with zero cloud servers.
 
 ## 1. Discovery Channels
 
@@ -38,8 +38,8 @@ Before opening a WebSocket, the mobile app can probe `http://<host>:8765/api/roo
 ```json
 {
   "app": "ClipRoom",
-  "version": "0.6.0",
-  "protocolVersion": 2,
+  "version": "0.7.0",
+  "protocolVersion": 3,
   "peerCount": 1,
   "maxPeers": 32,
   "latestSeq": 4,
@@ -51,29 +51,39 @@ Before opening a WebSocket, the mobile app can probe `http://<host>:8765/api/roo
 
 ## 3. WebSocket Session (`ws://<host>:8765`)
 
-### Handshake & Reconnect Catch-Up
-Send as the first text frame:
+### Handshake & Reconnect Catch-Up (Protocol v3 Challenge-Response)
+1. Immediately on WebSocket open, the hub sends `AUTH_CHALLENGE`:
+```json
+{
+  "type": "AUTH_CHALLENGE",
+  "nonce": "<64-char hex random nonce>",
+  "protocolVersion": 3
+}
+```
+2. Client replies with `AUTH_JOIN` containing `authProof = hex(SHA-256("cliproom:auth:v3:" + nonce + ":" + pin.toUpperCase()))` (plaintext `roomCode` is rejected):
 ```json
 {
   "type": "AUTH_JOIN",
-  "roomCode": "A7K9M2",
+  "authProof": "<64-char lowercase hex SHA-256>",
   "displayName": "Pixel 9",
   "client": "mobile",
-  "protocolVersion": 2,
+  "protocolVersion": 3,
   "sinceSeq": 0
 }
 ```
-
-On success, the hub replies:
+3. On success, the hub replies with `AUTH_OK` including a per-room 16-byte random hex `roomSalt`:
 ```json
 {
   "type": "AUTH_OK",
   "peerId": "3a9f10c2",
-  "protocolVersion": 2,
+  "protocolVersion": 3,
+  "roomSalt": "<32-char hex per-room salt>",
   "latestSeq": 4,
   "capabilities": {
     "resume": true,
     "multiFile": true,
+    "challengeAuth": true,
+    "encryptedFiles": true,
     "maxChunkBytes": 131072,
     "maxFileBytes": 68719476736
   }
@@ -81,13 +91,14 @@ On success, the hub replies:
 ```
 
 - Pass your last seen `seq` in `sinceSeq` when reconnecting after a network drop to receive only missed `HISTORY` items.
-- Reply to `{"type": "PING", "ts": <ms>}` immediately with `{"type": "PONG", "ts": <ms>}` to keep latency accurate.
+- Reply to `{"type": "PING", "sentAtEpochMs": <ms>}` immediately with `{"type": "PONG", "sentAtEpochMs": <ms>}` to keep latency accurate.
 
-### End-to-End Encryption (Optional / Default for Text)
-- Room key: `PBKDF2-SHA256(pin.toUpperCase(), salt="ClipRoom-E2EE-v1", iterations=100000, keyLen=256)` with AES-256-GCM (`iv` = 12 random bytes, Base64-encoded).
+### End-to-End Encryption (Text & File Chunks)
+- Room key: `PBKDF2-SHA256("cliproom:e2ee:" + pin.toUpperCase(), salt="cliproom-salt-v3:" + roomSalt, iterations=100000, keyLen=256)` with AES-256-GCM (`iv` = 12 random bytes).
+- Text messages use Base64 `iv` and `ct` (`enc: true`).
 
 ### Streaming Binary File Transfer
-1. Send `FILE_OFFER` (`fileId` = 32 lowercase hex chars, `targetId`: `"ALL"` or peerId, `fileName`, `fileSize`, `sha256`: `""`).
-2. Stream binary WebSocket frames: `[16 raw bytes of fileId][up to 64 KB–128 KB chunk payload]`.
-3. Send `FILE_DONE` (`fileId`, `targetId`, `sha256` hex digest).
-4. Receiver verifies SHA-256 and replies with `FILE_ACK` (`fileId`, `targetId`: senderId, `ok`: true/false).
+1. Send `FILE_OFFER` (`fileId` = 32 lowercase hex chars, `targetId`: `"ALL"` or peerId, `fileName`, `fileSize`, `wireSize`, `encrypted`: true/false, `sha256`: `""`). When `encrypted` is `true`, `wireSize = fileSize + numChunks * 28` (12-byte IV + 16-byte GCM tag per chunk).
+2. Stream binary WebSocket frames: `[16 raw bytes of fileId][12B IV + AES-GCM ciphertext + 16B tag]` (or raw chunk when `encrypted` is `false` for browser guests).
+3. Send `FILE_DONE` (`fileId`, `targetId`, `sha256` hex digest of plaintext).
+4. Receiver decrypts, verifies plaintext SHA-256, and replies with `FILE_ACK` (`fileId`, `targetId`: senderId, `ok`: true/false).

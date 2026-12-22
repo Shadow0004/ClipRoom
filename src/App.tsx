@@ -103,7 +103,9 @@ type RadioTelemetry = {
   secondsRemaining: number;
   cooldownSecs: number;
   connectedGuests: number;
+  transportMode?: string;
 };
+type TransportMode = 'auto' | 'internet_sharing' | 'wifi_direct' | 'lan_only';
 type DiscoveredRoom = {
   roomId: string;
   ssid: string;
@@ -117,6 +119,7 @@ type DiscoveredRoom = {
 type Incoming = {
   got: number; size: number; pct: number; name: string; from: string;
   sink: Sink; hasher: Sha256; expect: string; local: string; full: boolean; file?: Blob;
+  encrypted?: boolean;
 };
 type ConnState = 'connected' | 'reconnecting' | 'disconnected';
 
@@ -144,14 +147,21 @@ const fromB64 = (b64: string) => {
   return out;
 };
 
-async function deriveRoomKey(pin: string): Promise<CryptoKey | null> {
+function computeAuthProof(nonce: string, pin: string): string {
+  const h = new Sha256();
+  h.update(new TextEncoder().encode(`cliproom:auth:v3:${nonce}:${pin.toUpperCase()}`));
+  return h.hex();
+}
+
+async function deriveRoomKey(pin: string, roomSalt?: string): Promise<CryptoKey | null> {
   if (!crypto?.subtle?.importKey || !crypto?.subtle?.deriveKey) return null;
   try {
     const norm = pin.toUpperCase();
     const enc = new TextEncoder();
+    const saltStr = roomSalt ? `cliproom-salt-v3:${roomSalt}` : `cliproom-salt-v2:${norm}`;
     const base = await crypto.subtle.importKey('raw', enc.encode(`cliproom:e2ee:${norm}`), 'PBKDF2', false, ['deriveKey']);
     return await crypto.subtle.deriveKey(
-      { name: 'PBKDF2', salt: enc.encode(`cliproom-salt-v2:${norm}`), iterations: 100_000, hash: 'SHA-256' },
+      { name: 'PBKDF2', salt: enc.encode(saltStr), iterations: 100_000, hash: 'SHA-256' },
       base,
       { name: 'AES-GCM', length: 256 },
       false,
@@ -164,16 +174,50 @@ async function deriveRoomKey(pin: string): Promise<CryptoKey | null> {
 
 async function encryptText(key: CryptoKey, plaintext: string): Promise<{ iv: string; ct: string }> {
   const iv = crypto.getRandomValues(new Uint8Array(12));
-  const ctBuf = await crypto.subtle.encrypt({ name: 'AES-GCM', iv }, key, new TextEncoder().encode(plaintext));
+  const ctBuf = await crypto.subtle.encrypt(
+    { name: 'AES-GCM', iv: iv as Uint8Array<ArrayBuffer> },
+    key,
+    new TextEncoder().encode(plaintext) as Uint8Array<ArrayBuffer>
+  );
   return { iv: toB64(iv), ct: toB64(new Uint8Array(ctBuf)) };
 }
 
 async function decryptText(key: CryptoKey, ivB64: string, ctB64: string): Promise<string> {
-  const ptBuf = await crypto.subtle.decrypt({ name: 'AES-GCM', iv: fromB64(ivB64) }, key, fromB64(ctB64));
+  const ptBuf = await crypto.subtle.decrypt(
+    { name: 'AES-GCM', iv: fromB64(ivB64) as Uint8Array<ArrayBuffer> },
+    key,
+    fromB64(ctB64) as Uint8Array<ArrayBuffer>
+  );
   return new TextDecoder().decode(ptBuf);
 }
 
-const APP_VERSION = "0.6.4";
+async function encryptBytes(key: CryptoKey, plain: Uint8Array): Promise<Uint8Array> {
+  const iv = crypto.getRandomValues(new Uint8Array(12));
+  const ctBuf = await crypto.subtle.encrypt(
+    { name: 'AES-GCM', iv: iv as Uint8Array<ArrayBuffer> },
+    key,
+    plain as Uint8Array<ArrayBuffer>
+  );
+  const ct = new Uint8Array(ctBuf);
+  const out = new Uint8Array(12 + ct.length);
+  out.set(iv, 0);
+  out.set(ct, 12);
+  return out;
+}
+
+async function decryptBytes(key: CryptoKey, box: Uint8Array): Promise<Uint8Array> {
+  if (box.length < 28) throw new Error('Encrypted chunk too short');
+  const iv = box.subarray(0, 12);
+  const ct = box.subarray(12);
+  const ptBuf = await crypto.subtle.decrypt(
+    { name: 'AES-GCM', iv: iv as Uint8Array<ArrayBuffer> },
+    key,
+    ct as Uint8Array<ArrayBuffer>
+  );
+  return new Uint8Array(ptBuf);
+}
+
+const APP_VERSION = "0.7.0";
 const GITHUB_REPO = "Shadow0004/ClipRoom";
 const UPDATE_API_URL = `https://api.github.com/repos/${GITHUB_REPO}/releases/latest`;
 const RELEASES_PAGE_URL = `https://github.com/${GITHUB_REPO}/releases/latest`;
@@ -249,6 +293,12 @@ export default function App() {
   const [peers, setPeers] = useState<Peer[]>([]);
   const [mePeer, setMePeer] = useState<Peer | null>(null);
   const [showSettings, setShowSettings] = useState(false);
+  const [transportMode, setTransportMode] = useState<TransportMode>(() => {
+    const v = localStorage.getItem('cliproom_transport_mode');
+    return v === 'internet_sharing' || v === 'wifi_direct' || v === 'lan_only' ? v : 'auto';
+  });
+  const [askWifiSwitch, setAskWifiSwitch] = useState<boolean>(() => localStorage.getItem('cliproom_ask_wifi_switch') !== '0');
+  const [wifiSwitchPrompt, setWifiSwitchPrompt] = useState<{ roomLabel: string; resolve: (ok: boolean) => void } | null>(null);
   const [theme, setTheme] = useState<ThemeConfig>(() => loadSavedTheme());
   const [wallpaperUrl, setWallpaperUrl] = useState<string>(() => localStorage.getItem('cliproom_theme_wp') ?? '');
   const [secretTtl, setSecretTtl] = useState<number>(() => {
@@ -563,7 +613,30 @@ export default function App() {
       const id = hex(u.subarray(0, 16));
       const f = inc.current.get(id);
       if (!f) return;
-      const data = u.subarray(16);
+      const raw = u.subarray(16);
+      let data: Uint8Array = raw;
+      if (f.encrypted) {
+        if (!roomKeyR.current) {
+          inc.current.delete(id);
+          f.sink.abort();
+          patch(id, { ok: false, err: 'Encryption key unavailable for incoming file' });
+          if (ws.current?.readyState === WebSocket.OPEN && f.from) {
+            ws.current.send(JSON.stringify({ type: 'FILE_REJECT', fileId: id, targetId: f.from, reason: 'Encryption key unavailable' }));
+          }
+          return;
+        }
+        try {
+          data = await decryptBytes(roomKeyR.current, raw);
+        } catch {
+          inc.current.delete(id);
+          f.sink.abort();
+          patch(id, { ok: false, err: 'File chunk decryption failed' });
+          if (ws.current?.readyState === WebSocket.OPEN && f.from) {
+            ws.current.send(JSON.stringify({ type: 'FILE_REJECT', fileId: id, targetId: f.from, reason: 'File decryption failed' }));
+          }
+          return;
+        }
+      }
       f.hasher.update(data);
       try {
         await f.sink.write(data);
@@ -729,6 +802,7 @@ export default function App() {
       inc.current.set(key, {
         got: 0, size: m.fileSize, pct: 0, name: m.fileName, from: m.senderId, sink,
         hasher: new Sha256(), expect: m.sha256 || '', local: '', full: false,
+        encrypted: !!m.encrypted,
       });
     } else if (m.type === 'FILE_DONE') {
       const f = inc.current.get(m.fileId);
@@ -853,7 +927,7 @@ export default function App() {
           fail(new Error('Connection cancelled'));
           return;
         }
-        s.send(JSON.stringify({ type: 'AUTH_JOIN', roomCode: code, peerId: '', displayName: nameR.current, protocolVersion: 2, sinceSeq: lastSeqR.current }));
+        // Protocol v3: wait for host AUTH_CHALLENGE nonce before sending AUTH_JOIN proof
       };
       s.onerror = () => {
         if (!ok) fail(new Error(`Cannot reach host at ${host}:8765`));
@@ -881,6 +955,18 @@ export default function App() {
           } catch {
             return;
           }
+          if (m.type === 'AUTH_CHALLENGE' && typeof m.nonce === 'string') {
+            const authProof = computeAuthProof(m.nonce, code);
+            s.send(JSON.stringify({
+              type: 'AUTH_JOIN',
+              authProof,
+              peerId: '',
+              displayName: nameR.current,
+              protocolVersion: 3,
+              sinceSeq: lastSeqR.current,
+            }));
+            return;
+          }
           if (m.type === 'AUTH_OK') {
             if (connGen.current !== myGen) {
               s.close();
@@ -892,10 +978,16 @@ export default function App() {
             me.current = m.peerId;
             ws.current = s;
             setConnState('connected');
-            res();
-            if (fileQueueR.current.length > 0 && !drainingQueueR.current) {
-              void drainFileQueue();
-            }
+            const salt = typeof m.roomSalt === 'string' && m.roomSalt ? m.roomSalt : undefined;
+            frameQ.current = frameQ.current.then(async () => {
+              if (salt) {
+                roomKeyR.current = await deriveRoomKey(code, salt);
+              }
+              res();
+              if (fileQueueR.current.length > 0 && !drainingQueueR.current) {
+                void drainFileQueue();
+              }
+            });
             return;
           }
           if (m.type === 'AUTH_FAIL') {
@@ -974,6 +1066,7 @@ export default function App() {
         alwaysOn: alwaysOnPref,
         staticSsid,
         staticKey,
+        transportMode,
       });
       setRadio(tel);
       radioR.current = tel;
@@ -1080,6 +1173,20 @@ export default function App() {
       }
 
       if (!skipWifi) {
+        if (askWifiSwitch) {
+          setBusy('');
+          const okToSwitch = await new Promise<boolean>((resolve) => {
+            setWifiSwitchPrompt({
+              roomLabel: cleanRid ? `ClipRoom-${cleanRid}` : 'nearby ClipRoom hotspot',
+              resolve,
+            });
+          });
+          if (!okToSwitch) {
+            setErr('Cancelled — kept your current Wi-Fi. Tick "LAN mode" to join on the same router without switching Wi-Fi.');
+            setBusy('');
+            return;
+          }
+        }
         setBusy(`Connecting to Wi-Fi burst${cleanRid ? ` for room ${cleanRid}` : ''}…`);
         const joinedSsid = await invoke<string>('join_wifi', {
           roomId: cleanRid || null,
@@ -1251,7 +1358,11 @@ export default function App() {
       timestamp: Date.now(),
     };
     let enc = false;
-    if (roomKeyR.current && !hasWebPeer.current) {
+    if (!hasWebPeer.current) {
+      if (!roomKeyR.current) {
+        flash('Encryption key not ready — refusing to send unencrypted');
+        return false;
+      }
       const { iv, ct } = await encryptText(roomKeyR.current, text);
       payload = { ...payload, enc: true, iv, ct };
       enc = true;
@@ -1427,6 +1538,13 @@ export default function App() {
       previewUrl = URL.createObjectURL(f); // a File is already a Blob: no copy in memory
       blobUrls.current.push(previewUrl);
     }
+    const encryptFile = !hasWebPeer.current;
+    if (encryptFile && !roomKeyR.current) {
+      flash('Encryption key not ready — refusing to send unencrypted file');
+      return;
+    }
+    const numChunks = f.size === 0 ? 1 : Math.ceil(f.size / CHUNK);
+    const wireSize = encryptFile ? f.size + numChunks * 28 : f.size;
     // The hash is computed while streaming and sent afterwards in FILE_DONE: no memory spike, no extra pass.
     s.send(
       JSON.stringify({
@@ -1436,19 +1554,22 @@ export default function App() {
         targetId: tg,
         fileName: f.name,
         fileSize: f.size,
+        wireSize,
+        encrypted: encryptFile,
         sha256: '',
       })
     );
     const expectedAcks = tg === 'ALL' ? Math.max(1, peers.length) : 1;
     add({ key: fid, me: true, to: tg, file: { name: f.name, size: f.size, pct: 0, isImage, url: previewUrl, acks: [], expectedAcks } });
     const hasher = new Sha256();
-    const frame = (part: Uint8Array) => {
-      const fr = new Uint8Array(16 + part.length);
+    const frame = async (part: Uint8Array) => {
+      const body = encryptFile && roomKeyR.current ? await encryptBytes(roomKeyR.current, part) : part;
+      const fr = new Uint8Array(16 + body.length);
       fr.set(idb);
-      fr.set(part, 16);
+      fr.set(body, 16);
       s.send(fr);
     };
-    if (f.size === 0) frame(new Uint8Array(0));
+    if (f.size === 0) await frame(new Uint8Array(0));
     let sent = 0;
     let pct = -1;
     for (let o = 0; o < f.size; o += READ_CHUNK) {
@@ -1465,7 +1586,7 @@ export default function App() {
         }
         while (s.bufferedAmount > 256 * 1024) await sleep(10);
         const part = big.subarray(p, p + CHUNK);
-        frame(part);
+        await frame(part);
         sent += part.length;
       }
       const np = Math.floor((sent / Math.max(1, f.size)) * 100);
@@ -1912,6 +2033,47 @@ export default function App() {
             Reset Theme
           </button>
         </div>
+
+        <div className="settings-divider" />
+        <h3 style={{ margin: '0 0 4px' }}>Connection &amp; Transport Mode</h3>
+        <label className="fmeta row-between">
+          <span>Host transport mode:</span>
+          <select
+            className="sel-box"
+            value={transportMode}
+            onChange={(e) => {
+              const v = e.target.value as TransportMode;
+              setTransportMode(v);
+              localStorage.setItem('cliproom_transport_mode', v);
+            }}
+          >
+            <option value="auto">Auto (Wi-Fi Direct / LAN)</option>
+            <option value="internet_sharing">Host Internet Sharing (Mobile Hotspot / ICS)</option>
+            <option value="wifi_direct">Wi-Fi Direct Only (Offline)</option>
+            <option value="lan_only">LAN Only (No Hotspot)</option>
+            <option value="webrtc" disabled>Remote WebRTC (Coming in v0.7.2)</option>
+          </select>
+        </label>
+        <div className="fmeta" style={{ textAlign: 'left', marginTop: 4 }}>
+          {transportMode === 'internet_sharing'
+            ? 'Uses Windows Mobile Hotspot (ICS) so guests stay online through your internet. Mutually exclusive with Wi-Fi Direct.'
+            : transportMode === 'wifi_direct'
+              ? 'Creates an offline-only Wi-Fi Direct Soft-AP. Best when neither PC needs internet.'
+              : transportMode === 'lan_only'
+                ? 'Never starts a hotspot. Peers join over the same router or mobile hotspot.'
+                : 'Starts Wi-Fi Direct Soft-AP for nearby discovery while allowing same-router LAN joins.'}
+        </div>
+        <label className="fmeta row-between" style={{ marginTop: 8, cursor: 'pointer' }}>
+          <span>Ask before switching my Wi-Fi when joining a room</span>
+          <input
+            type="checkbox"
+            checked={askWifiSwitch}
+            onChange={(e) => {
+              setAskWifiSwitch(e.target.checked);
+              localStorage.setItem('cliproom_ask_wifi_switch', e.target.checked ? '1' : '0');
+            }}
+          />
+        </label>
 
         <div className="settings-divider" />
         <h3 style={{ margin: '0 0 4px' }}>Sensitive Message Auto-Delete</h3>
@@ -2475,6 +2637,50 @@ export default function App() {
             </div>
           </div>
         )}
+        {wifiSwitchPrompt && (
+          <div
+            className="modal-backdrop"
+            onClick={() => {
+              const p = wifiSwitchPrompt;
+              setWifiSwitchPrompt(null);
+              p.resolve(false);
+            }}
+          >
+            <div className="modal-panel" onClick={(e) => e.stopPropagation()}>
+              <div className="modal-eyebrow mono">WI-FI SWITCH CONFIRMATION</div>
+              <h3 style={{ margin: '4px 0 8px' }}>Switch Wi-Fi to join {wifiSwitchPrompt.roomLabel}?</h3>
+              <div className="fmeta" style={{ textAlign: 'left', lineHeight: 1.5, marginBottom: 14 }}>
+                Joining this nearby room will switch your PC&apos;s Wi-Fi adapter to the host&apos;s hotspot.
+                If your PC has one Wi-Fi adapter, you may temporarily lose your current Wi-Fi internet unless the host enabled{' '}
+                <b>Host Internet Sharing (ICS)</b>.
+              </div>
+              <div className="modal-actions">
+                <button
+                  type="button"
+                  className="btn ghost"
+                  onClick={() => {
+                    const p = wifiSwitchPrompt;
+                    setWifiSwitchPrompt(null);
+                    p.resolve(false);
+                  }}
+                >
+                  Keep My Wi-Fi
+                </button>
+                <button
+                  type="button"
+                  className="btn"
+                  onClick={() => {
+                    const p = wifiSwitchPrompt;
+                    setWifiSwitchPrompt(null);
+                    p.resolve(true);
+                  }}
+                >
+                  Switch &amp; Join
+                </button>
+              </div>
+            </div>
+          </div>
+        )}
         {localeNote && (
           <div className="modal-backdrop" onClick={() => setLocaleNote(null)}>
             <div className="modal-panel" onClick={(e) => e.stopPropagation()}>
@@ -2516,6 +2722,18 @@ export default function App() {
               <div className="fmeta mono" style={{ marginTop: 6 }}>
                 Room ID: {radio.roomId} · IP: {radio.ip}
               </div>
+              {radio.transportMode && (
+                <div className="fmeta mono">
+                  Mode:{' '}
+                  {radio.transportMode === 'internet_sharing'
+                    ? 'Internet Sharing (ICS)'
+                    : radio.transportMode === 'lan_only'
+                      ? 'LAN Only'
+                      : radio.transportMode === 'wifi_direct'
+                        ? 'Wi-Fi Direct (Offline)'
+                        : 'Auto (Wi-Fi Direct / LAN)'}
+                </div>
+              )}
               <div className="fmeta mono">
                 {radio.wifiBurstActive ? `SSID: ${radio.ssid}` : 'Hotspot sleeping to save battery'}
               </div>

@@ -223,9 +223,16 @@ pub fn detect_host_ip(softap_active: bool) -> String {
 }
 
 #[cfg(windows)]
+pub struct TetheringSession {
+    prev_ssid: Option<String>,
+    prev_pass: Option<String>,
+}
+
+#[cfg(windows)]
 pub struct SoftAp {
     publisher: Option<windows::Devices::WiFiDirect::WiFiDirectAdvertisementPublisher>,
     _listener: Option<windows::Devices::WiFiDirect::WiFiDirectConnectionListener>,
+    tethering: Option<TetheringSession>,
 }
 #[cfg(windows)]
 unsafe impl Send for SoftAp {}
@@ -240,6 +247,7 @@ impl SoftAp {
             SoftAp {
                 publisher: None,
                 _listener: None,
+                tethering: None,
             }
         }
         #[cfg(not(windows))]
@@ -250,8 +258,13 @@ impl SoftAp {
 
     pub fn stop(&self) {
         #[cfg(windows)]
-        if let Some(p) = &self.publisher {
-            let _ = p.Stop();
+        {
+            if let Some(p) = &self.publisher {
+                let _ = p.Stop();
+            }
+            if let Some(t) = &self.tethering {
+                stop_internet_sharing_ap(t);
+            }
         }
     }
 }
@@ -332,7 +345,120 @@ pub fn start_burst_ap_with_creds(ssid: &str, passphrase: &str) -> Result<SoftAp,
     Ok(SoftAp {
         publisher: Some(publisher),
         _listener: Some(listener),
+        tethering: None,
     })
+}
+
+/// Start Windows Mobile Hotspot (ICS) via WinRT NetworkOperatorTetheringManager so connected
+/// ClipRoom guests keep internet access routed through the host's upstream connection.
+/// Saves the user's previous Mobile Hotspot SSID/passphrase and restores them on stop().
+#[cfg(windows)]
+pub fn start_internet_sharing_ap(ssid: &str, passphrase: &str) -> Result<SoftAp, String> {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+    if ssid.is_empty() || ssid.len() > 32 || passphrase.len() < 8 || passphrase.len() > 63 {
+        return Err("Invalid SSID or WPA2 passphrase length".into());
+    }
+
+    let script = concat!(
+        "$ErrorActionPreference='Stop'; ",
+        "$p=[Windows.Networking.Connectivity.NetworkInformation,Windows.Networking.Connectivity,ContentType=WindowsRuntime]::GetInternetConnectionProfile(); ",
+        "if($null -eq $p){ Write-Error 'No active internet connection to share on this PC.'; exit 2 }; ",
+        "$tm=[Windows.Networking.NetworkOperators.NetworkOperatorTetheringManager,Windows.Networking.NetworkOperators,ContentType=WindowsRuntime]::CreateFromConnectionProfile($p); ",
+        "$cfg=$tm.GetCurrentAccessPointConfiguration(); ",
+        "$prevSsid=$cfg.Ssid; $prevPass=$cfg.Passphrase; ",
+        "if($tm.TetheringOperationalState -eq 'On'){ ",
+        "  $st=$tm.StopTetheringAsync(); ",
+        "  for($i=0;$i -lt 100 -and $st.Status -eq 'Started';$i++){ Start-Sleep -Milliseconds 100 } ",
+        "}; ",
+        "$cfg.Ssid=$env:CR_SSID; $cfg.Passphrase=$env:CR_PASS; ",
+        "$co=$tm.ConfigureAccessPointAsync($cfg); ",
+        "for($i=0;$i -lt 100 -and $co.Status -eq 'Started';$i++){ Start-Sleep -Milliseconds 100 }; ",
+        "$op=$tm.StartTetheringAsync(); ",
+        "for($i=0;$i -lt 150 -and $op.Status -eq 'Started';$i++){ Start-Sleep -Milliseconds 100 }; ",
+        "if($tm.TetheringOperationalState -ne 'On'){ Write-Error ('Mobile Hotspot did not start: ' + $tm.TetheringOperationalState); exit 3 }; ",
+        "Write-Output ('PREV_SSID=' + $prevSsid); ",
+        "Write-Output ('PREV_PASS=' + $prevPass)"
+    );
+
+    let out = std::process::Command::new("powershell.exe")
+        .args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-WindowStyle",
+            "Hidden",
+            "-Command",
+            script,
+        ])
+        .env("CR_SSID", ssid)
+        .env("CR_PASS", passphrase)
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+        .map_err(|e| format!("Failed to start Host Internet Sharing: {e}"))?;
+
+    if !out.status.success() {
+        let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        let msg = if !err.is_empty() { err } else { stdout };
+        return Err(format!("Host Internet Sharing failed: {msg}"));
+    }
+
+    let mut prev_ssid = None;
+    let mut prev_pass = None;
+    for line in String::from_utf8_lossy(&out.stdout).lines() {
+        if let Some(v) = line.strip_prefix("PREV_SSID=") {
+            if !v.is_empty() && !v.starts_with("ClipRoom-") {
+                prev_ssid = Some(v.to_string());
+            }
+        } else if let Some(v) = line.strip_prefix("PREV_PASS=") {
+            if v.len() >= 8 {
+                prev_pass = Some(v.to_string());
+            }
+        }
+    }
+
+    Ok(SoftAp {
+        publisher: None,
+        _listener: None,
+        tethering: Some(TetheringSession { prev_ssid, prev_pass }),
+    })
+}
+
+#[cfg(windows)]
+fn stop_internet_sharing_ap(session: &TetheringSession) {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    let script = concat!(
+        "$ErrorActionPreference='SilentlyContinue'; ",
+        "$p=[Windows.Networking.Connectivity.NetworkInformation,Windows.Networking.Connectivity,ContentType=WindowsRuntime]::GetInternetConnectionProfile(); ",
+        "if($null -eq $p){ exit 0 }; ",
+        "$tm=[Windows.Networking.NetworkOperators.NetworkOperatorTetheringManager,Windows.Networking.NetworkOperators,ContentType=WindowsRuntime]::CreateFromConnectionProfile($p); ",
+        "if($tm.TetheringOperationalState -eq 'On'){ ",
+        "  $st=$tm.StopTetheringAsync(); ",
+        "  for($i=0;$i -lt 100 -and $st.Status -eq 'Started';$i++){ Start-Sleep -Milliseconds 100 } ",
+        "}; ",
+        "if($env:CR_PREV_SSID -and $env:CR_PREV_PASS){ ",
+        "  $cfg=$tm.GetCurrentAccessPointConfiguration(); ",
+        "  $cfg.Ssid=$env:CR_PREV_SSID; $cfg.Passphrase=$env:CR_PREV_PASS; ",
+        "  $co=$tm.ConfigureAccessPointAsync($cfg); ",
+        "  for($i=0;$i -lt 100 -and $co.Status -eq 'Started';$i++){ Start-Sleep -Milliseconds 100 } ",
+        "}"
+    );
+    let mut cmd = std::process::Command::new("powershell.exe");
+    cmd.args([
+        "-NoProfile",
+        "-NonInteractive",
+        "-WindowStyle",
+        "Hidden",
+        "-Command",
+        script,
+    ])
+    .creation_flags(CREATE_NO_WINDOW);
+    if let (Some(ps), Some(pp)) = (&session.prev_ssid, &session.prev_pass) {
+        cmd.env("CR_PREV_SSID", ps).env("CR_PREV_PASS", pp);
+    }
+    let _ = cmd.output();
 }
 
 #[cfg(not(windows))]
@@ -343,6 +469,11 @@ pub fn start_burst_ap_with_creds(_ssid: &str, _passphrase: &str) -> Result<SoftA
 #[cfg(not(windows))]
 pub fn start_burst_ap(_room_id: &str, _pin: &str, _nonce: &str) -> Result<SoftAp, String> {
     Err("Wi-Fi Direct Soft-AP is active on Windows; using local LAN socket on this OS.".into())
+}
+
+#[cfg(not(windows))]
+pub fn start_internet_sharing_ap(_ssid: &str, _passphrase: &str) -> Result<SoftAp, String> {
+    Err("Host Internet Sharing (Mobile Hotspot) is only supported on Windows.".into())
 }
 
 #[cfg(windows)]

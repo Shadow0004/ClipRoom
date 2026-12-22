@@ -7,6 +7,7 @@
 
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 use std::{
     collections::{HashMap, HashSet, VecDeque},
     net::IpAddr,
@@ -29,10 +30,11 @@ use tokio_tungstenite::{
     },
 };
 
-pub const PROTOCOL_VERSION: u32 = 2;
+pub const PROTOCOL_VERSION: u32 = 3;
 pub const MAX_FILE_BYTES: u64 = 64 * 1024 * 1024 * 1024; // 64 GB protocol ceiling; real limit is free disk space
+const MAX_WIRE_BYTES: u64 = MAX_FILE_BYTES + (MAX_FILE_BYTES / (128 * 1024) + 2) * 64;
 const MAX_TEXT_BYTES: usize = 2 * 1024 * 1024; // 2 MB max text/control message
-const MAX_BIN_FRAME_BYTES: usize = 128 * 1024 + 16; // 128 KB max binary chunk + 16-byte fileId header
+const MAX_BIN_FRAME_BYTES: usize = 128 * 1024 + 16 + 64; // 128 KB chunk + 16B fileId + 12B IV + 16B GCM tag + margin
 const LOCKOUT_MS: u64 = 60_000;
 const ROUTE_TIMEOUT_MS: u64 = 5 * 60_000; // 5 minutes idle route expiry
 const MAX_PEERS: usize = 32;
@@ -62,8 +64,29 @@ struct FileRoute {
     last_activity_ms: u64,
 }
 
+fn compute_auth_proof(nonce: &str, pin: &str) -> String {
+    let digest = Sha256::digest(format!("cliproom:auth:v3:{nonce}:{}", pin.to_ascii_uppercase()).as_bytes());
+    digest.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+fn ct_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+fn random_hex(bytes: usize) -> String {
+    (0..bytes).map(|_| format!("{:02x}", rand::random::<u8>())).collect()
+}
+
 struct Hub {
     pin: String,
+    room_salt: String,
     peers: HashMap<String, Peer>,
     routes: HashMap<String, FileRoute>,
     fails: HashMap<IpAddr, (u32, u64)>,
@@ -236,6 +259,7 @@ pub async fn run(
 ) {
     let hub: Shared = Arc::new(Mutex::new(Hub {
         pin,
+        room_salt: random_hex(16),
         peers: HashMap::new(),
         routes: HashMap::new(),
         fails: HashMap::new(),
@@ -377,6 +401,17 @@ async fn conn(hub: Shared, s: TcpStream, ip: IpAddr, mut stop: watch::Receiver<b
         _ => return,
     };
     let (mut w, mut r) = ws.split();
+    let auth_nonce = random_hex(32);
+    if w.send(txt(json!({
+        "type": "AUTH_CHALLENGE",
+        "nonce": auth_nonce,
+        "protocolVersion": PROTOCOL_VERSION
+    })))
+    .await
+    .is_err()
+    {
+        return;
+    }
     let first = tokio::time::timeout(Duration::from_secs(5), r.next()).await;
     let Ok(Some(Ok(Message::Text(t)))) = first else { return };
     let v: Value = serde_json::from_str(&t).unwrap_or_default();
@@ -391,11 +426,16 @@ async fn conn(hub: Shared, s: TcpStream, ip: IpAddr, mut stop: watch::Receiver<b
             h.fails.get(&ip),
             Some(&(n, ts)) if n >= 3 && now.saturating_sub(ts) < LOCKOUT_MS
         );
+        let expected_proof = compute_auth_proof(&auth_nonce, &h.pin);
+        let proof_ok = v["authProof"]
+            .as_str()
+            .map(|p| ct_eq(p.to_ascii_lowercase().as_bytes(), expected_proof.as_bytes()))
+            .unwrap_or(false);
         if blocked {
             Err("Too many attempts. Try again in 60 seconds.")
         } else if h.peers.len() >= MAX_PEERS {
             Err("Room is full (max 32 peers).")
-        } else if v["type"] != "AUTH_JOIN" || !v["roomCode"].as_str().map(|c| c.eq_ignore_ascii_case(&h.pin)).unwrap_or(false) {
+        } else if v["type"] != "AUTH_JOIN" || !proof_ok {
             if counts {
                 let entry = h.fails.entry(ip).or_insert((0, 0));
                 if entry.0 >= 3 && now.saturating_sub(entry.1) >= LOCKOUT_MS {
@@ -449,16 +489,22 @@ async fn conn(hub: Shared, s: TcpStream, ip: IpAddr, mut stop: watch::Receiver<b
     };
 
     let since_seq = v["sinceSeq"].as_u64().unwrap_or(0);
-    let latest_seq = hub.lock().unwrap_or_else(|e| e.into_inner()).seq;
+    let (latest_seq, room_salt) = {
+        let h = hub.lock().unwrap_or_else(|e| e.into_inner());
+        (h.seq, h.room_salt.clone())
+    };
     let _ = w
         .send(txt(json!({
             "type": "AUTH_OK",
             "peerId": id,
             "protocolVersion": PROTOCOL_VERSION,
+            "roomSalt": room_salt,
             "latestSeq": latest_seq,
             "capabilities": {
                 "resume": true,
                 "multiFile": true,
+                "challengeAuth": true,
+                "encryptedFiles": true,
                 "maxChunkBytes": 128 * 1024,
                 "maxFileBytes": MAX_FILE_BYTES
             }
@@ -571,8 +617,9 @@ fn on_text(hub: &Shared, id: &str, t: &str) {
         "FILE_OFFER" => {
             h.last_transfer_ms.store(now, Ordering::Relaxed);
             let file_size = v["fileSize"].as_u64().unwrap_or(0);
+            let wire_size = v["wireSize"].as_u64().unwrap_or(file_size);
             let Some(fid) = v["fileId"].as_str().map(|s| s.to_string()) else { return };
-            if file_size > MAX_FILE_BYTES {
+            if file_size > MAX_FILE_BYTES || wire_size < file_size || wire_size > MAX_WIRE_BYTES {
                 h.send(
                     id,
                     txt(json!({
@@ -623,7 +670,7 @@ fn on_text(hub: &Shared, id: &str, t: &str) {
                     sender_id: id.to_string(),
                     recipients: recipients.clone(),
                     acked_by: HashSet::new(),
-                    expected_bytes: file_size,
+                    expected_bytes: wire_size,
                     relayed_bytes: 0,
                     completed: false,
                     last_activity_ms: now,
@@ -804,7 +851,7 @@ async fn on_bin(hub: &Shared, id: &str, b: Vec<u8>) {
             Some(route) if route.sender_id == id => {
                 route.last_activity_ms = now;
                 route.relayed_bytes = route.relayed_bytes.saturating_add(payload_len);
-                if route.relayed_bytes > route.expected_bytes || route.relayed_bytes > MAX_FILE_BYTES {
+                if route.relayed_bytes > route.expected_bytes || route.relayed_bytes > MAX_WIRE_BYTES {
                     (route.recipients.iter().cloned().collect::<Vec<_>>(), true)
                 } else {
                     if route.relayed_bytes == route.expected_bytes {
@@ -883,32 +930,98 @@ mod tests {
     use super::*;
     use tokio_tungstenite::connect_async;
 
-    #[tokio::test]
-    async fn disconnected_group_recipient_notifies_sender() {
+    #[test]
+    fn auth_proof_is_case_insensitive_and_constant_time() {
+        let p1 = compute_auth_proof("deadbeef", "a1b2c3");
+        let p2 = compute_auth_proof("deadbeef", "A1B2C3");
+        let p3 = compute_auth_proof("deadbeef", "ZZZZZZ");
+        assert_eq!(p1.len(), 64);
+        assert!(ct_eq(p1.as_bytes(), p2.as_bytes()));
+        assert!(!ct_eq(p1.as_bytes(), p3.as_bytes()));
+    }
+
+    async fn spawn_test_hub(pin: &str) -> (u16, watch::Sender<bool>) {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
         let (stop_tx, stop_rx) = watch::channel(false);
         let last_ms = Arc::new(AtomicU64::new(0));
         let peers = Arc::new(AtomicUsize::new(0));
+        let pin_owned = pin.to_string();
         tokio::spawn(async move {
-            run(listener, "Q4W8R2".into(), last_ms, peers, stop_rx).await;
+            run(listener, pin_owned, last_ms, peers, stop_rx).await;
         });
+        (port, stop_tx)
+    }
 
-        let join = |name: &'static str| async move {
-            let (mut ws, _) = connect_async(format!("ws://127.0.0.1:{port}")).await.unwrap();
-            ws.send(Message::Text(
-                json!({"type": "AUTH_JOIN", "roomCode": "Q4W8R2", "displayName": name, "protocolVersion": 2})
-                    .to_string(),
+    async fn join_peer(
+        port: u16,
+        pin: &str,
+        name: &str,
+    ) -> (
+        tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<TcpStream>>,
+        Value,
+    ) {
+        let (mut ws, _) = connect_async(format!("ws://127.0.0.1:{port}")).await.unwrap();
+        let chal_txt = match ws.next().await.unwrap().unwrap() {
+            Message::Text(t) => t,
+            other => panic!("expected AUTH_CHALLENGE, got {other:?}"),
+        };
+        let chal: Value = serde_json::from_str(&chal_txt).unwrap();
+        assert_eq!(chal["type"], "AUTH_CHALLENGE");
+        let nonce = chal["nonce"].as_str().unwrap();
+        let proof = compute_auth_proof(nonce, pin);
+        ws.send(Message::Text(
+            json!({
+                "type": "AUTH_JOIN",
+                "authProof": proof,
+                "displayName": name,
+                "protocolVersion": PROTOCOL_VERSION
+            })
+            .to_string(),
+        ))
+        .await
+        .unwrap();
+        let ok_txt = match ws.next().await.unwrap().unwrap() {
+            Message::Text(t) => t,
+            other => panic!("expected AUTH_OK, got {other:?}"),
+        };
+        let ok: Value = serde_json::from_str(&ok_txt).unwrap();
+        (ws, ok)
+    }
+
+    #[tokio::test]
+    async fn challenge_auth_accepts_valid_proof_and_rejects_plaintext_pin() {
+        let (port, stop_tx) = spawn_test_hub("K7M9P2").await;
+
+        let (mut bad_ws, _) = connect_async(format!("ws://127.0.0.1:{port}")).await.unwrap();
+        let _ = bad_ws.next().await;
+        bad_ws
+            .send(Message::Text(
+                json!({ "type": "AUTH_JOIN", "roomCode": "K7M9P2", "displayName": "Sniffer" }).to_string(),
             ))
             .await
             .unwrap();
-            let _ = ws.next().await; // AUTH_OK
-            ws
+        let fail_txt = match bad_ws.next().await.unwrap().unwrap() {
+            Message::Text(t) => t,
+            other => panic!("expected AUTH_FAIL, got {other:?}"),
         };
+        let fail: Value = serde_json::from_str(&fail_txt).unwrap();
+        assert_eq!(fail["type"], "AUTH_FAIL");
 
-        let mut ws_a = join("Alice").await;
-        let mut ws_b = join("Bob").await;
-        let ws_c = join("Charlie").await;
+        let (_good_ws, ok) = join_peer(port, "k7m9p2", "Host").await;
+        assert_eq!(ok["type"], "AUTH_OK");
+        assert_eq!(ok["protocolVersion"], PROTOCOL_VERSION);
+        assert_eq!(ok["roomSalt"].as_str().unwrap().len(), 32);
+
+        let _ = stop_tx.send(true);
+    }
+
+    #[tokio::test]
+    async fn disconnected_group_recipient_notifies_sender_and_history_file_has_seq() {
+        let (port, stop_tx) = spawn_test_hub("Q4W8R2").await;
+        let (mut ws_a, _) = join_peer(port, "Q4W8R2", "Alice").await;
+        let (mut ws_b, _) = join_peer(port, "Q4W8R2", "Bob").await;
+        let (ws_c, _) = join_peer(port, "Q4W8R2", "Charlie").await;
 
         let fid = "0123456789abcdef0123456789abcdef";
         ws_a.send(Message::Text(
@@ -916,8 +1029,10 @@ mod tests {
                 "type": "FILE_OFFER",
                 "fileId": fid,
                 "targetId": "ALL",
-                "fileName": "notes.pdf",
-                "fileSize": 1024
+                "fileName": "report.pdf",
+                "fileSize": 1024,
+                "wireSize": 1052,
+                "encrypted": true
             })
             .to_string(),
         ))
@@ -954,6 +1069,25 @@ mod tests {
             }
         }
         assert!(saw_reject, "Alice should be notified when Charlie disconnects");
+
+        let (mut ws_d, _) = join_peer(port, "Q4W8R2", "Dave").await;
+        let mut saw_hist_seq = false;
+        for _ in 0..6 {
+            if let Ok(Some(Ok(Message::Text(t)))) =
+                tokio::time::timeout(Duration::from_secs(1), ws_d.next()).await
+            {
+                let v: Value = serde_json::from_str(&t).unwrap();
+                if v["type"] == "HISTORY" {
+                    let items = v["items"].as_array().unwrap();
+                    if items.iter().any(|it| it["type"] == "HISTORY_FILE" && it["seq"].as_u64().unwrap_or(0) >= 1) {
+                        saw_hist_seq = true;
+                        break;
+                    }
+                }
+            }
+        }
+        assert!(saw_hist_seq, "HISTORY_FILE should include a positive seq number");
+
         let _ = stop_tx.send(true);
     }
 }

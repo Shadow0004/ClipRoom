@@ -57,6 +57,7 @@ struct BurstState {
     cooldown_secs: u64,
     static_ssid: Option<String>,
     static_key: Option<String>,
+    transport_mode: String,
 }
 
 #[derive(Serialize)]
@@ -78,6 +79,7 @@ struct RadioTelemetry {
     seconds_remaining: u64,
     cooldown_secs: u64,
     connected_guests: usize,
+    transport_mode: String,
 }
 
 fn effective_cooldown(burst: &BurstState, has_had_guest: bool) -> u64 {
@@ -126,6 +128,7 @@ fn snapshot_telemetry(
         seconds_remaining: remaining,
         cooldown_secs: burst.cooldown_secs,
         connected_guests,
+        transport_mode: burst.transport_mode.clone(),
     }
 }
 
@@ -142,19 +145,36 @@ fn activate_burst_inner(
         return;
     }
 
+    if burst.transport_mode == "lan_only" {
+        burst.ap.stop();
+        burst.ap = softap::SoftAp::none();
+        burst.active = false;
+        burst.nonce.clear();
+        burst.ssid = "LAN Only (no hotspot)".into();
+        burst.passphrase.clear();
+        burst.ap_error = None;
+        let lan_ip = softap::detect_lan_ip();
+        ble.start_host_beacon(room_id, false, false, burst.epoch.max(1), "0000", lan_ip.as_deref());
+        return;
+    }
+
+    // Mutual exclusion: always stop any previous AP/Hotspot before starting a new one
+    burst.ap.stop();
+    burst.ap = softap::SoftAp::none();
+
     let next_epoch = burst.epoch.wrapping_add(1).max(1);
     let nonce = softap::generate_burst_nonce();
-    let (ssid, passphrase, res) = match (&burst.static_ssid, &burst.static_key) {
-        (Some(ss), Some(sk)) if !ss.is_empty() && sk.len() >= 8 => (
-            ss.clone(),
-            sk.clone(),
-            softap::start_burst_ap_with_creds(ss, sk),
-        ),
+    let (ssid, passphrase) = match (&burst.static_ssid, &burst.static_key) {
+        (Some(ss), Some(sk)) if !ss.is_empty() && sk.len() >= 8 => (ss.clone(), sk.clone()),
         _ => (
             softap::dynamic_ssid(room_id, &nonce),
             softap::dynamic_passphrase(room_id, pin, &nonce),
-            softap::start_burst_ap(room_id, pin, &nonce),
         ),
+    };
+    let res = if burst.transport_mode == "internet_sharing" {
+        softap::start_internet_sharing_ap(&ssid, &passphrase)
+    } else {
+        softap::start_burst_ap_with_creds(&ssid, &passphrase)
     };
 
     match res {
@@ -358,6 +378,7 @@ async fn create_room(
     always_on: Option<bool>,
     static_ssid: Option<String>,
     static_key: Option<String>,
+    transport_mode: Option<String>,
     state: tauri::State<'_, AppState>,
 ) -> Result<RadioTelemetry, String> {
     close_active_async(&state).await;
@@ -392,6 +413,12 @@ async fn create_room(
         cooldown_secs: cooldown_secs.unwrap_or(15).clamp(5, 300),
         static_ssid,
         static_key,
+        transport_mode: match transport_mode.as_deref() {
+            Some("internet_sharing") => "internet_sharing".into(),
+            Some("lan_only") => "lan_only".into(),
+            Some("wifi_direct") => "wifi_direct".into(),
+            _ => "auto".into(),
+        },
     }));
 
     // Start in initial handshake burst so joining peers can authenticate

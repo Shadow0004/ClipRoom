@@ -11,7 +11,8 @@ Stop messaging yourself on WhatsApp, emailing yourself 2-line code snippets, or 
 ## ✨ Why ClipRoom Exists (Features)
 
 * **🔢 Private 6-Digit Room PINs + Public Room IDs:** Spin up a private room in one click. Nearby BLE/Wi-Fi discovery broadcasts only a random 4-character public Room ID (`ClipRoom-<ROOM_ID>-<4HEX>`)—your secret 6-digit PIN is never broadcast over the air.
-* **🔐 End-to-End Encrypted Messages (AES-256-GCM):** Text and code snippets are encrypted with AES-256-GCM derived from your room PIN, keeping clipboard traffic private even on shared LAN/college Wi-Fi.
+* **🔐 End-to-End Encrypted Text & File Chunks (Protocol v3):** Both clipboard messages and binary file chunks are encrypted with AES-256-GCM using a per-room salted PBKDF2 key, paired with zero-plaintext-PIN challenge-response authentication (`AUTH_CHALLENGE` → `AUTH_JOIN`).
+* **🌐 Selectable Transport Modes & Host Internet Sharing (ICS):** Choose between **Auto (Wi-Fi Direct / LAN)**, **Host Internet Sharing (Windows Mobile Hotspot / ICS)** so guests stay online through your PC's internet, **Wi-Fi Direct Only (Offline)**, or **LAN Only** in Lobby Settings — plus an **Ask Before Switching Wi-Fi** guard for single-adapter guests.
 * **🔋 Battery-Smart Hybrid Radio (BLE + Wi-Fi Direct):**
   * **Guest-Aware Keep-Alive & Always-On Mode:** Wi-Fi stays awake for a 2-minute initial join window, remains active automatically while any guest is connected, or can be locked **Always On** with one click.
   * **Idle Eco Standby:** When everyone leaves and the idle timer (`10s`–`2m`) runs out, the Soft-AP sleeps while **Bluetooth LE (BLE)** handles low-power room presence.

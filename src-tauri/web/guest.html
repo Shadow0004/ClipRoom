@@ -101,11 +101,16 @@ function showErr(t){shownErr=true;$('#err').textContent=t;$('#go').disabled=fals
 function connect(){
   shownErr=false;let ok=false;
   ws=new WebSocket('ws://'+location.host);ws.binaryType='arraybuffer';
-  ws.onopen=()=>ws.send(JSON.stringify({type:'AUTH_JOIN',roomCode:pin,displayName:name,client:'web'}));
   ws.onmessage=e=>{
     if(typeof e.data!=='string'){onBin(e.data);return}
     let m;try{m=JSON.parse(e.data)}catch(x){return}
     if(!ok){
+      if(m.type==='AUTH_CHALLENGE'&&m.nonce){
+        const h=new Sha256();
+        h.update(new TextEncoder().encode('cliproom:auth:v3:'+m.nonce+':'+pin.toUpperCase()));
+        ws.send(JSON.stringify({type:'AUTH_JOIN',authProof:h.hex(),displayName:name,client:'web',protocolVersion:3}));
+        return;
+      }
       if(m.type==='AUTH_OK'){ok=true;joined=true;me=m.peerId;$('#lobby').classList.add('hide');$('#room').classList.remove('hide');$('#banner').classList.add('hide');$('#dot').className='dot';$('#rc').textContent=pin;drawPeers();add({sys:1,text:'Joined room '+pin+'.'});return}
       if(m.type==='AUTH_FAIL'){showErr(m.reason||'Rejected');return}
     }

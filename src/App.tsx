@@ -217,7 +217,7 @@ async function decryptBytes(key: CryptoKey, box: Uint8Array): Promise<Uint8Array
   return new Uint8Array(ptBuf);
 }
 
-const APP_VERSION = "0.7.0";
+const APP_VERSION = "0.7.1";
 const GITHUB_REPO = "Shadow0004/ClipRoom";
 const UPDATE_API_URL = `https://api.github.com/repos/${GITHUB_REPO}/releases/latest`;
 const RELEASES_PAGE_URL = `https://github.com/${GITHUB_REPO}/releases/latest`;

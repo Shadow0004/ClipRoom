@@ -270,17 +270,6 @@ impl SoftAp {
 }
 
 #[cfg(windows)]
-pub fn start_burst_ap(room_id: &str, pin: &str, nonce: &str) -> Result<SoftAp, String> {
-    if !is_valid_hex4(room_id) || !is_valid_pin(pin) || !is_valid_hex4(nonce) {
-        return Err("Invalid room parameters for Wi-Fi Direct Soft-AP".into());
-    }
-    start_burst_ap_with_creds(
-        &dynamic_ssid(room_id, nonce),
-        &dynamic_passphrase(room_id, pin, nonce),
-    )
-}
-
-#[cfg(windows)]
 pub fn start_burst_ap_with_creds(ssid: &str, passphrase: &str) -> Result<SoftAp, String> {
     use windows::{
         core::HSTRING,
@@ -364,20 +353,20 @@ pub fn start_internet_sharing_ap(ssid: &str, passphrase: &str) -> Result<SoftAp,
     let script = concat!(
         "$ErrorActionPreference='Stop'; ",
         "$p=[Windows.Networking.Connectivity.NetworkInformation,Windows.Networking.Connectivity,ContentType=WindowsRuntime]::GetInternetConnectionProfile(); ",
-        "if($null -eq $p){ Write-Error 'No active internet connection to share on this PC.'; exit 2 }; ",
+        "if($null -eq $p){ [Console]::Error.WriteLine('No active internet connection to share on this PC.'); exit 2 }; ",
         "$tm=[Windows.Networking.NetworkOperators.NetworkOperatorTetheringManager,Windows.Networking.NetworkOperators,ContentType=WindowsRuntime]::CreateFromConnectionProfile($p); ",
         "$cfg=$tm.GetCurrentAccessPointConfiguration(); ",
         "$prevSsid=$cfg.Ssid; $prevPass=$cfg.Passphrase; ",
-        "if($tm.TetheringOperationalState -eq 'On'){ ",
+        "if($tm.TetheringOperationalState -ne 'Off'){ ",
         "  $st=$tm.StopTetheringAsync(); ",
-        "  for($i=0;$i -lt 100 -and $st.Status -eq 'Started';$i++){ Start-Sleep -Milliseconds 100 } ",
+        "  for($i=0;$i -lt 100 -and ($st.Status -eq 'Started' -or $tm.TetheringOperationalState -eq 'InTransition');$i++){ Start-Sleep -Milliseconds 100 } ",
         "}; ",
         "$cfg.Ssid=$env:CR_SSID; $cfg.Passphrase=$env:CR_PASS; ",
         "$co=$tm.ConfigureAccessPointAsync($cfg); ",
         "for($i=0;$i -lt 100 -and $co.Status -eq 'Started';$i++){ Start-Sleep -Milliseconds 100 }; ",
         "$op=$tm.StartTetheringAsync(); ",
-        "for($i=0;$i -lt 150 -and $op.Status -eq 'Started';$i++){ Start-Sleep -Milliseconds 100 }; ",
-        "if($tm.TetheringOperationalState -ne 'On'){ Write-Error ('Mobile Hotspot did not start: ' + $tm.TetheringOperationalState); exit 3 }; ",
+        "for($i=0;$i -lt 150 -and ($op.Status -eq 'Started' -or $tm.TetheringOperationalState -eq 'InTransition');$i++){ Start-Sleep -Milliseconds 100 }; ",
+        "if($tm.TetheringOperationalState -ne 'On'){ [Console]::Error.WriteLine('Mobile Hotspot did not start: ' + $tm.TetheringOperationalState); exit 3 }; ",
         "Write-Output ('PREV_SSID=' + $prevSsid); ",
         "Write-Output ('PREV_PASS=' + $prevPass)"
     );
@@ -434,9 +423,9 @@ fn stop_internet_sharing_ap(session: &TetheringSession) {
         "$p=[Windows.Networking.Connectivity.NetworkInformation,Windows.Networking.Connectivity,ContentType=WindowsRuntime]::GetInternetConnectionProfile(); ",
         "if($null -eq $p){ exit 0 }; ",
         "$tm=[Windows.Networking.NetworkOperators.NetworkOperatorTetheringManager,Windows.Networking.NetworkOperators,ContentType=WindowsRuntime]::CreateFromConnectionProfile($p); ",
-        "if($tm.TetheringOperationalState -eq 'On'){ ",
+        "if($tm.TetheringOperationalState -ne 'Off'){ ",
         "  $st=$tm.StopTetheringAsync(); ",
-        "  for($i=0;$i -lt 100 -and $st.Status -eq 'Started';$i++){ Start-Sleep -Milliseconds 100 } ",
+        "  for($i=0;$i -lt 100 -and ($st.Status -eq 'Started' -or $tm.TetheringOperationalState -eq 'InTransition');$i++){ Start-Sleep -Milliseconds 100 } ",
         "}; ",
         "if($env:CR_PREV_SSID -and $env:CR_PREV_PASS){ ",
         "  $cfg=$tm.GetCurrentAccessPointConfiguration(); ",
@@ -463,11 +452,6 @@ fn stop_internet_sharing_ap(session: &TetheringSession) {
 
 #[cfg(not(windows))]
 pub fn start_burst_ap_with_creds(_ssid: &str, _passphrase: &str) -> Result<SoftAp, String> {
-    Err("Wi-Fi Direct Soft-AP is active on Windows; using local LAN socket on this OS.".into())
-}
-
-#[cfg(not(windows))]
-pub fn start_burst_ap(_room_id: &str, _pin: &str, _nonce: &str) -> Result<SoftAp, String> {
     Err("Wi-Fi Direct Soft-AP is active on Windows; using local LAN socket on this OS.".into())
 }
 

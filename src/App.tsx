@@ -217,7 +217,7 @@ async function decryptBytes(key: CryptoKey, box: Uint8Array): Promise<Uint8Array
   return new Uint8Array(ptBuf);
 }
 
-const APP_VERSION = "0.7.1";
+const APP_VERSION = "0.7.2";
 const GITHUB_REPO = "Shadow0004/ClipRoom";
 const UPDATE_API_URL = `https://api.github.com/repos/${GITHUB_REPO}/releases/latest`;
 const RELEASES_PAGE_URL = `https://github.com/${GITHUB_REPO}/releases/latest`;
@@ -2051,7 +2051,7 @@ export default function App() {
             <option value="internet_sharing">Host Internet Sharing (Mobile Hotspot / ICS)</option>
             <option value="wifi_direct">Wi-Fi Direct Only (Offline)</option>
             <option value="lan_only">LAN Only (No Hotspot)</option>
-            <option value="webrtc" disabled>Remote WebRTC (Coming in v0.7.2)</option>
+            <option value="webrtc" disabled>Remote WebRTC (Coming soon)</option>
           </select>
         </label>
         <div className="fmeta" style={{ textAlign: 'left', marginTop: 4 }}>
@@ -2266,8 +2266,12 @@ export default function App() {
             </div>
             <div className="diag-row">
               <span>Windows Mobile Hotspot</span>
-              <span className={'diag-pill ' + (diagData.mobileHotspotActive ? 'err' : 'ok')}>
-                {diagData.mobileHotspotActive ? 'ON (blocks Wi-Fi Direct)' : 'Off (no conflict)'}
+              <span className={'diag-pill ' + (diagData.mobileHotspotActive ? (radio?.transportMode === 'internet_sharing' ? 'ok' : 'err') : 'ok')}>
+                {diagData.mobileHotspotActive
+                  ? radio?.transportMode === 'internet_sharing'
+                    ? 'ON (Host Internet Sharing active)'
+                    : 'ON (blocks Wi-Fi Direct)'
+                  : 'Off (no conflict)'}
               </span>
             </div>
             <div className="diag-row">
@@ -2282,7 +2286,7 @@ export default function App() {
                 TCP {diagData.wsPort} {diagData.hubActive ? 'Listening' : 'Idle'} · UDP {diagData.udpDiscoveryPort}
               </span>
             </div>
-            {diagData.mobileHotspotActive && (
+            {diagData.mobileHotspotActive && radio?.transportMode !== 'internet_sharing' && (
               <div className="err" style={{ marginTop: 4 }}>
                 Turn off Windows Mobile Hotspot if you want ClipRoom Wi-Fi Direct Soft-AP mode to start cleanly.
               </div>
